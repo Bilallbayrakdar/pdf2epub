@@ -508,6 +508,9 @@ def _matches_running_key(sk: str, rkeys: set[str]) -> bool:
     return False
 
 
+_PDF_TOP_KEYS_CACHE: dict[str, set[str]] = {}
+
+
 def _cluster_running_keys(keys: list[str], pdf_path: Path | str | None = None) -> set[str]:
     counts = Counter(k for k in keys if len(k) >= 4)
     clusters: list[list[str]] = []
@@ -523,24 +526,27 @@ def _cluster_running_keys(keys: list[str], pdf_path: Path | str | None = None) -
     rkeys = {cl[0] for cl in clusters if sum(counts[x] for x in cl) >= 3}
 
     if pdf_path and Path(pdf_path).is_file():
-        import pypdfium2 as pdfium
+        pkey = str(Path(pdf_path).resolve())
+        if pkey not in _PDF_TOP_KEYS_CACHE:
+            import pypdfium2 as pdfium
 
-        pdf = pdfium.PdfDocument(str(pdf_path))
-        try:
-            top_counts: Counter[str] = Counter()
-            for page in pdf:
-                tp = page.get_textpage()
-                for ln in tp.get_text_bounded().splitlines():
-                    s = ln.strip()
-                    if not s or re.fullmatch(r"[\d\sIVXLCDMivxlcdm.]{1,8}", s):
-                        continue
-                    tk = _key(_clean_inline(s))
-                    if len(tk) >= 4:
-                        top_counts[tk] += 1
-                    break
-            rkeys |= {tk for tk, c in top_counts.items() if c >= 3}
-        finally:
-            pdf.close()
+            pdf = pdfium.PdfDocument(pkey)
+            try:
+                top_counts: Counter[str] = Counter()
+                for page in pdf:
+                    tp = page.get_textpage()
+                    for ln in tp.get_text_bounded().splitlines():
+                        s = ln.strip()
+                        if not s or re.fullmatch(r"[\d\sIVXLCDMivxlcdm.]{1,8}", s):
+                            continue
+                        tk = _key(_clean_inline(s))
+                        if len(tk) >= 4:
+                            top_counts[tk] += 1
+                        break
+                _PDF_TOP_KEYS_CACHE[pkey] = {tk for tk, c in top_counts.items() if c >= 3}
+            finally:
+                pdf.close()
+        rkeys |= _PDF_TOP_KEYS_CACHE[pkey]
     return rkeys
 
 

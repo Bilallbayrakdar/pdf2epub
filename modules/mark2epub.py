@@ -640,12 +640,12 @@ def _markdown_slice_to_xhtml(
 
 def _prepare_markdown(
     work_dir_path: Path, md_filename: str, content: Optional[str] = None
-) -> tuple[str, list[str], list[TocEntry]]:
+) -> tuple[str, list[str], list[TocEntry], Optional[Path]]:
     raw_md = (work_dir_path / md_filename).read_text(encoding="utf-8") if content is None else content
     pdf_path = resolve_pdf_path(work_dir_path, md_filename)
     markdown_data = sanitize_marker_markdown(raw_md)
     # Link TOC first so images inside İçindekiler are stripped before image collection
-    markdown_data, toc_entries = link_contents(markdown_data)
+    markdown_data, toc_entries = link_contents(markdown_data, pdf_path=pdf_path)
     markdown_data, chapter_images = process_markdown_for_images(markdown_data, work_dir_path)
     # @start MD-EPUB-HEAD
     markdown_data = normalize_heading_hierarchy(markdown_data, doc_hint=md_filename)
@@ -653,16 +653,16 @@ def _prepare_markdown(
     # @start PDF-MD-FOOT
     markdown_data = normalize_footnotes_and_breaks(markdown_data, pdf_path=pdf_path)
     # @end PDF-MD-FOOT
-    return markdown_data, chapter_images, toc_entries
+    return markdown_data, chapter_images, toc_entries, pdf_path
 
 
 def get_chapter_XML(
     work_dir: str, md_filename: str, css_filenames: list[str], content: Optional[str] = None
 ) -> tuple[str, list[str], list[TocEntry]]:
     """Convert one Markdown document to XHTML and return (xhtml, images, toc_entries)."""
-    markdown_data, chapter_images, toc_entries = _prepare_markdown(Path(work_dir), md_filename, content)
+    markdown_data, chapter_images, toc_entries, pdf_path = _prepare_markdown(Path(work_dir), md_filename, content)
     doc_title = _extract_doc_title(markdown_data, Path(md_filename).stem)
-    markdown_data = format_verse_line_numbers(markdown_data)
+    markdown_data = format_verse_line_numbers(markdown_data, pdf_path=pdf_path)
     local_toc = [TocEntry(e.title, e.level, e.anchor, f"#{e.anchor}" if e.anchor else "") for e in toc_entries]
     return _markdown_slice_to_xhtml(markdown_data, css_filenames, doc_title=doc_title), chapter_images, local_toc
 # @end MD-EPUB-CHAP
@@ -731,7 +731,7 @@ def render_markdown_spines(
 ) -> tuple[list[SpineDoc], list[str], list[TocEntry]]:
     """Partition a Markdown document at chapter anchors into separate XHTML spine documents."""
     stem = Path(md_filename).stem
-    markdown_data, chapter_images, toc_entries = _prepare_markdown(Path(work_dir), md_filename, content)
+    markdown_data, chapter_images, toc_entries, pdf_path = _prepare_markdown(Path(work_dir), md_filename, content)
     fn_defs = {m.group(1): m.group(0) for m in _FN_DEF.finditer(markdown_data)}
     body_md = _FN_DEF.sub("", markdown_data) if fn_defs else markdown_data
     lines = body_md.splitlines()
@@ -766,7 +766,7 @@ def render_markdown_spines(
         seg_md = "\n".join(seg_lines) + "\n"
         seg_md = re.sub(r"\]\(#([A-Za-z0-9_:-]+)\)", _rewrite_link, seg_md)
         doc_title = _extract_doc_title(seg_md, stem)
-        seg_md = format_verse_line_numbers(seg_md)
+        seg_md = format_verse_line_numbers(seg_md, pdf_path=pdf_path)
         if fn_defs:
             used_fns = [fid for fid in re.findall(r"\[\^([^\]]+)\](?!:)", seg_md) if fid in fn_defs]
             seg_defs = [fn_defs[fid] for fid in dict.fromkeys(used_fns)]
@@ -896,11 +896,14 @@ def main(args, interactive: bool = True):
             if toc_entries:
                 ic_doc = next(
                     (quote(sp.filename) for sp in spines if 'id="icindekiler"' in sp.xhtml),
-                    quote(spines[0].filename),
+                    None,
                 )
-                ic_href = f"{ic_doc}#icindekiler"
-                toc_href = toc_href or ic_href
-                nav_entries.append(TocEntry("İçindekiler", 1, "icindekiler", ic_href))
+                if ic_doc:
+                    ic_href = f"{ic_doc}#icindekiler"
+                    toc_href = toc_href or ic_href
+                    nav_entries.append(TocEntry("İçindekiler", 1, "icindekiler", ic_href))
+                else:
+                    toc_href = toc_href or "TOC.xhtml"
                 nav_entries.extend(toc_entries)
             elif spines:
                 stem = Path(chapter["markdown"]).stem

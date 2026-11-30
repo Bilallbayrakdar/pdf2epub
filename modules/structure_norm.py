@@ -35,8 +35,13 @@ _SUP_FN_LINE = re.compile(
     r"^\s*<sup>\s*(\d{1,2}|[*†‡§•.\s]+|[ıIl])\s*</sup>\s*\.?\s*(?=[A-ZÇĞİÖŞÜ\"“'‘(\[]|\S+\s)"
 )
 _EXPLICIT_FN_PREFIX = re.compile(
-    r"^\s*(?:<sup>\s*(\d{1,2}|[*†‡§•.\s]+|[ıIl])\s*</sup>\s*\.?\s*|(\d{1,2})\s*\.?\s+(?=[A-ZÇĞİÖŞÜ\"“'‘(])|([*†‡§•']+)\s+(?=[A-ZÇĞİÖŞÜ]))"
+    r"^\s*(?:<sup>\s*(\d{1,2}|[*†‡§•.\s]+|[ıIl])\s*</sup>\s*\.?\s*"
+    r"|(\d{1,2}|[ıIlJ][0Oo\d]|\d[0OoıIl])\s*\.?\s+(?=[A-ZÇĞİÖŞÜ\"“'‘(])"
+    r"|([*†‡§•']+)\s+(?=[A-ZÇĞİÖŞÜ]))"
 )
+_PIPE_TABLE_BLOCK = re.compile(r"(?m)(?:^[ \t]*\|.*\|[ \t]*\n?)+")
+_PIPE_SEP_ROW = re.compile(r"^\|[\s|:-]+\|$")
+_OCR_COUNTER_MAP = str.maketrans({"ı": "1", "I": "1", "l": "1", "o": "0", "O": "0", "s": "5", "S": "5", "z": "2", "Z": "2", "b": "8", "B": "8"})
 _EDITOR_NOTE_TAIL = re.compile(r"(?:[-–—]\s*(?:ed|ç|haz)\.\s*n\.|\((?:ed|ç|haz)\.\s*n\.\))\s*$", re.I)
 _FN_DEF_LINE = re.compile(r"^\s*\[\^([^\]]+)\]:\s*(.*)$")
 _MULTIPARA_FN_DEF = re.compile(r"(?m)^\[\^([^\]]+)\]:.*(?:\n+(?:[ \t]{2,}|\t).*)*")
@@ -65,6 +70,11 @@ def _norm_nodig(text: str) -> str:
     return re.sub(r"^[\d*•†‡§]+", "", _norm(text))
 
 
+def _norm_fn_align(text: str) -> str:
+    s = text.translate(str.maketrans({"1": "ı", "I": "ı", "l": "ı", "0": "o", "O": "o"}))
+    return re.sub(r"[\d*•†‡§]+", "", _norm(s))
+
+
 def _fuzzy_key(text: str) -> str:
     s = _ANCHOR_RE.sub(" ", text)
     s = re.sub(r"<[^>]+>|\[\^[^\]]+\]|[*_`·\\↓]+", " ", s)
@@ -89,6 +99,65 @@ def resolve_pdf_path(work_dir: Path, md_filename: str = "") -> Path | None:
 
 
 # @start PDF-MD-FOOT
+def _parse_ocr_counter(raw: str) -> int | None:
+    cleaned = re.sub(r"[\s.]+", "", raw.strip()).translate(_OCR_COUNTER_MAP)
+    if cleaned.isdigit() and 1 <= int(cleaned) <= 9999:
+        return int(cleaned)
+    return None
+
+
+def unwrap_verse_counter_tables(markdown_text: str) -> str:
+    """Unwrap 2-column [verse | sparse right-margin counter] pipe tables into inline verse text."""
+    def _repl(m: re.Match) -> str:
+        raw_tbl = m.group(0)
+        rows = [ln.strip() for ln in raw_tbl.strip().splitlines() if ln.strip() and not _PIPE_SEP_ROW.match(ln.strip())]
+        if len(rows) < 3:
+            return raw_tbl
+        parsed_rows: list[tuple[str, str]] = []
+        for r in rows:
+            cells = [c.strip() for c in r.strip("|").split("|")]
+            if len(cells) > 2 or "](#" in cells[0]:
+                return raw_tbl
+            c1 = cells[0]
+            c2 = cells[1] if len(cells) == 2 else ""
+            if len(c2) > 8:
+                return raw_tbl
+            parsed_rows.append((c1, c2))
+        if not any(any(ch.isalpha() for ch in c1) for c1, _ in parsed_rows):
+            return raw_tbl
+        empty_cnt = sum(1 for _, c2 in parsed_rows if not c2)
+        non_empty = [(idx, c2) for idx, (_, c2) in enumerate(parsed_rows) if c2]
+        if not non_empty or empty_cnt / len(parsed_rows) < 0.30:
+            return raw_tbl
+
+        slot_vals: list[tuple[int, int | None]] = [(slot_i, _parse_ocr_counter(c2)) for slot_i, (_, c2) in enumerate(non_empty)]
+        valid = [(si, v) for si, v in slot_vals if v is not None and v % 5 == 0]
+        if len(non_empty) == 1:
+            if len(valid) != 1:
+                return raw_tbl
+            resolved_c2 = {non_empty[0][0]: valid[0][1]}
+        else:
+            base_votes = Counter(v - si * 5 for si, v in valid)
+            best_base, best_cnt = base_votes.most_common(1)[0] if base_votes else (0, 0)
+            if best_cnt >= max(2, int(len(non_empty) * 0.65)) and best_base > 0:
+                resolved_c2 = {row_idx: best_base + si * 5 for si, (row_idx, _) in enumerate(non_empty)}
+            else:
+                if len(valid) < len(non_empty) or any(b <= a or (b - a) % 5 != 0 for (_, a), (_, b) in zip(valid, valid[1:])):
+                    return raw_tbl
+                resolved_c2 = {row_idx: v for (row_idx, _), (_, v) in zip(non_empty, valid)}
+
+        acc = ""
+        for row_idx, (c1, _) in enumerate(parsed_rows):
+            piece = f"{resolved_c2[row_idx]} {c1}".strip() if row_idx in resolved_c2 else c1
+            if not piece:
+                continue
+            acc = _join_prose_pair(acc, piece) if acc else piece
+        trail = "\n" if raw_tbl.endswith("\n") else ""
+        return acc + trail
+
+    return _PIPE_TABLE_BLOCK.sub(_repl, markdown_text)
+
+
 def _clean_pdf_lines(raw: str) -> list[str]:
     lns = [ln.strip() for ln in raw.replace("\x02", "-").replace("\u00ad", "-").splitlines() if ln.strip()]
     while lns and re.fullmatch(r"[\d\sIVXLCDMivxlcdmxlı1.]{1,10}", lns[-1]):
@@ -176,13 +245,21 @@ def _scan_pdf_open(pdf: pdfium.PdfDocument) -> list[_PdfPageInfo]:
     ]
 
 
+_PDF_LAYOUT_CACHE: dict[str, list[_PdfPageInfo]] = {}
+
+
 def _scan_pdf_layout(pdf_path: Path) -> list[_PdfPageInfo]:
-    pdf = pdfium.PdfDocument(str(pdf_path))
+    key = str(pdf_path.resolve())
+    if key in _PDF_LAYOUT_CACHE:
+        return _PDF_LAYOUT_CACHE[key]
+    pdf = pdfium.PdfDocument(key)
     try:
-        return _scan_pdf_open(pdf)
+        res = _scan_pdf_open(pdf)
     finally:
         gc.collect()
         pdf.close()
+    _PDF_LAYOUT_CACHE[key] = res
+    return res
 # @end PDF-MD-FOOT-SCAN
 
 
@@ -250,10 +327,10 @@ def _align_pdf_fn_zones(
 ) -> dict[int, tuple[int, int, _PdfPageInfo]]:
     if not zones:
         return {}
-    md_norms = [_norm_nodig(b) for b in blocks]
+    md_norms = [_norm_fn_align(b) for b in blocks]
     gram_idx: dict[str, list[int]] = defaultdict(list)
     for i, mn in enumerate(md_norms):
-        if i in manzum or _is_non_fn_zone_block(blocks[i]):
+        if _is_non_fn_zone_block(blocks[i]):
             continue
         for step, width in ((3, 6), (4, 9)):
             for pos in range(0, max(1, len(mn) - width + 1), step):
@@ -263,7 +340,7 @@ def _align_pdf_fn_zones(
 
     zone_cands: list[list[tuple[int, int, float]]] = []
     for z in zones:
-        fn_n = _norm_nodig(z.fn_text)
+        fn_n = _norm_fn_align(z.fn_text)
         if len(fn_n) < 3:
             zone_cands.append([])
             continue
@@ -275,23 +352,23 @@ def _align_pdf_fn_zones(
         seeds = {idx for idx, _ in hits.most_common(45)}
         if len(fn_n) < 28:
             for idx, mn in enumerate(md_norms):
-                if idx not in manzum and not _is_non_fn_zone_block(blocks[idx]) and mn:
+                if not _is_non_fn_zone_block(blocks[idx]) and mn:
                     if fn_n == mn or (len(fn_n) >= 7 and fn_n in mn and len(mn) <= len(fn_n) * 2 + 15):
                         seeds.add(idx)
         spans: dict[tuple[int, int], float] = {}
         for idx in seeds:
             for s_i in range(max(0, idx - 3), idx + 1):
-                if s_i in manzum or _is_non_fn_zone_block(blocks[s_i]):
+                if _is_non_fn_zone_block(blocks[s_i]):
                     continue
                 acc = ""
                 for e_i in range(s_i, min(len(blocks), s_i + 8)):
-                    if e_i in manzum or _is_non_fn_zone_block(blocks[e_i]):
+                    if _is_non_fn_zone_block(blocks[e_i]):
                         break
                     acc += md_norms[e_i]
                     if len(acc) > len(fn_n) * 1.45 + 35:
                         break
                     r = SequenceMatcher(None, fn_n, acc, autojunk=False).ratio()
-                    if r >= 0.70 and r > spans.get((s_i, e_i), 0.0):
+                    if r >= 0.65 and r > spans.get((s_i, e_i), 0.0):
                         spans[(s_i, e_i)] = r
         zone_cands.append(sorted((s_i, e_i, r) for (s_i, e_i), r in spans.items()))
 
@@ -332,11 +409,17 @@ def _strip_fn_prefix(blk: str) -> tuple[str | None, str]:
         norm_m = "*"
     else:
         norm_m = re.sub(r"\s+", "", raw)
+        if re.fullmatch(r"[J][0Oo]", norm_m):
+            norm_m = "30"
+        elif re.fullmatch(r"[0-9ıIlOo]{2}", norm_m):
+            norm_m = norm_m.translate(str.maketrans({"ı": "1", "I": "1", "l": "1", "o": "0", "O": "0"}))
     body = blk[m.end() :].lstrip(" .")
     return (norm_m or "*"), body.strip()
 
 
-def _insert_callout_in_block(text: str, marker: str, fn_id: str, min_pos: int = 0) -> tuple[str, int] | None:
+def _insert_callout_in_block(
+    text: str, marker: str, fn_id: str, min_pos: int = 0, in_manzum: bool = False
+) -> tuple[str, int] | None:
     sub = text[min_pos:]
     patterns: list[tuple[str, bool]] = []
     if marker.isdigit():
@@ -344,12 +427,13 @@ def _insert_callout_in_block(text: str, marker: str, fn_id: str, min_pos: int = 
         patterns.append((rf"<sup>\s*{sup_alt}\s*</sup>", False))
         if marker in _UNICODE_SUPS:
             patterns.append((re.escape(_UNICODE_SUPS[marker]), False))
-        patterns.append((rf"(?<=[A-Za-zÇĞİÖŞÜçğıöşü.,;!?\"”’')\]\-])\s*{re.escape(marker)}(?![0-9A-Za-zÇĞİÖŞÜçğıöşü])", False))
+        patterns.append((rf"(?<=[A-Za-zÇĞİÖŞÜçğıöşü.,;!?\"”’')\]\-]){re.escape(marker)}(?![0-9A-Za-zÇĞİÖŞÜçğıöşü])", False))
+        patterns.append((rf"(?<=[A-Za-zÇĞİÖŞÜçğıöşü.,;!?\"”’')\]\-])[ \t]+{re.escape(marker)}(?![0-9A-Za-zÇĞİÖŞÜçğıöşü])", False))
         if marker == "1":
-            patterns.append((r"(?<=[.,;!?\"”’')\]])\s*ı(?=\s|$|[.,;!?\"”’')])", False))
+            patterns.append((r"(?<=[.,;!?\"”’')\]])[ \t]*ı(?=\s|$|[.,;!?\"”’')])", False))
             patterns.append((r"(?<=[aeıioöuüAEIİOÖUÜ])ı(?=\b|\s|[.,;!?\"”’')])", False))
             patterns.append((r"(?<='nın|'nin|'nun|'nün|'dan|'den|'tan|'ten)ı(?=\b|\s|[.,;!?\"”’')])", False))
-            patterns.append((r"(?<=[A-Za-zÇĞİÖŞÜçğıöşü])\s+ı(?=\s|$|[.,;!?\"”’')])", False))
+            patterns.append((r"(?<=[A-Za-zÇĞİÖŞÜçğıöşü])[ \t]+ı(?=\s|$|[.,;!?\"”’')])", False))
     else:
         patterns.append((r"<sup>\s*(?:\*|[•†‡§.\s]+)\s*</sup>", False))
         patterns.append((r"(?<=[A-Za-zÇĞİÖŞÜçğıöşü.,;!?\"”’')\]])(?:\\\*|\*|·)(?=\s|$|[.,;!?\"”’')])", True))
@@ -358,17 +442,30 @@ def _insert_callout_in_block(text: str, marker: str, fn_id: str, min_pos: int = 
         (m.start(), m.end())
         for m in re.finditer(r"\[\^[^\]]+\]|`[^`\n]+`|\]\([^)\n]*\)", text)
     ]
+    m_int = int(marker) if marker.isdigit() else -1
     for pat, check_emph in patterns:
         for m in re.finditer(pat, sub):
             abs_s, abs_e = min_pos + m.start(), min_pos + m.end()
             if any(es <= abs_s < ee or es < abs_e <= ee for es, ee in existing_spans):
                 continue
+            if marker.isdigit():
+                if re.match(r"^\.\d{3}\b", text[abs_e:]) or re.search(r"\d\.$", text[max(0, abs_s - 6) : abs_s]):
+                    continue
+                if re.match(r"^[ \t]+[0-9Oo]{1,3}\b", text[abs_e:]):
+                    continue
+                if in_manzum and m_int > 0 and m_int % 5 == 0 and text[abs_s] in " \t":
+                    near = text[max(0, abs_s - 350) : min(len(text), abs_e + 350)]
+                    if any(
+                        nb > 0 and re.search(rf"(?<!\w){nb}(?!\w)", near)
+                        for nb in (m_int - 5, m_int + 5)
+                    ):
+                        continue
             if check_emph and m.group(0) == "*":
                 line_start = text.rfind("\n", 0, abs_s) + 1
                 if len(re.findall(r"(?<!\\)\*", text[line_start:abs_s])) % 2 == 1:
                     continue
             prev_word = re.findall(r"[A-Za-zÇĞİÖŞÜçğıöşü]+", text[max(0, abs_s - 15) : abs_s])
-            if marker.isdigit() and abs_s > 0 and text[abs_s - 1].isspace() and prev_word:
+            if marker.isdigit() and abs_s > 0 and (text[abs_s - 1].isspace() or text[abs_s].isspace()) and prev_word:
                 if prev_word[-1].replace("İ", "i").lower() in _SKIP_NUM_WORDS:
                     continue
             new_text = f"{text[:abs_s]}[^{fn_id}]{text[abs_e:]}"
@@ -409,6 +506,19 @@ def normalize_footnotes_and_breaks(markdown_text: str, pdf_path: Path | str | No
         return key
 
     masked = _FENCE_MASK.sub(_stash_fence, markdown_text)
+    masked = unwrap_verse_counter_tables(masked)
+    resolved_pdf = Path(pdf_path) if pdf_path and Path(pdf_path).is_file() else None
+    misplaced_fids = set(re.findall(r"\[\^(fn-\d+)\](?=\.\d{3}\b)", masked))
+    if misplaced_fids:
+        masked = re.sub(
+            r"([A-Za-zÇĞİÖŞÜçğıöşü]?)\[\^(fn-\d+)\](?=\.\d{3}\b)",
+            lambda m: f"{m.group(1)} 1" if m.group(1) else "1",
+            masked,
+        )
+        if resolved_pdf is not None:
+            for fid in misplaced_fids:
+                masked = re.sub(rf"(?m)^\[\^{re.escape(fid)}\]:.*(?:\n+(?:[ \t]{{2,}}|\t).*)*\n*", "", masked)
+
     existing_fn_norms: list[str] = []
     max_fn_num = 0
     for m in _MULTIPARA_FN_DEF.finditer(masked):
@@ -447,7 +557,6 @@ def normalize_footnotes_and_breaks(markdown_text: str, pdf_path: Path | str | No
             blocks.append("\n".join(cur).strip())
 
     manzum = _detect_manzum_blocks(blocks)
-    resolved_pdf = Path(pdf_path) if pdf_path and Path(pdf_path).is_file() else None
     page_infos = _scan_pdf_layout(resolved_pdf) if resolved_pdf else []
     fn_zones = [
         p
@@ -577,7 +686,7 @@ def normalize_footnotes_and_breaks(markdown_text: str, pdf_path: Path | str | No
             for ci in range(cur_cand_pos, len(search_cands)):
                 b_idx = search_cands[ci]
                 min_p = cur_char_pos if ci == cur_cand_pos else 0
-                res = _insert_callout_in_block(blocks[b_idx], note["marker"], note["id"], min_p)
+                res = _insert_callout_in_block(blocks[b_idx], note["marker"], note["id"], min_p, in_manzum=(b_idx in manzum))
                 if res is not None:
                     blocks[b_idx], next_pos = res
                     cur_cand_pos = ci
@@ -586,7 +695,7 @@ def normalize_footnotes_and_breaks(markdown_text: str, pdf_path: Path | str | No
                     break
             if placed_blk is None:
                 for b_idx in reversed(search_cands):
-                    res = _insert_callout_in_block(blocks[b_idx], note["marker"], note["id"], 0)
+                    res = _insert_callout_in_block(blocks[b_idx], note["marker"], note["id"], 0, in_manzum=(b_idx in manzum))
                     if res is not None:
                         blocks[b_idx], _ = res
                         placed_blk = b_idx
@@ -599,7 +708,7 @@ def normalize_footnotes_and_breaks(markdown_text: str, pdf_path: Path | str | No
             if placed_blk is None and allow_post_lookahead and zone_end + 1 < len(blocks):
                 nxt_k = zone_end + 1
                 if nxt_k not in is_fn_block and not _is_special_block(blocks[nxt_k]):
-                    res = _insert_callout_in_block(blocks[nxt_k], note["marker"], note["id"], 0)
+                    res = _insert_callout_in_block(blocks[nxt_k], note["marker"], note["id"], 0, in_manzum=(nxt_k in manzum))
                     if res is not None:
                         blocks[nxt_k], _ = res
                         placed_blk = nxt_k
@@ -615,6 +724,35 @@ def normalize_footnotes_and_breaks(markdown_text: str, pdf_path: Path | str | No
             if placed_blk is not None:
                 attached_defs[placed_blk].append(f"[^{note['id']}]: {note['text']}")
         prev_end = zone_end
+
+    # Recover short bottom-of-page PDF footnotes omitted from Markdown by marker-pdf
+    next_fn_serial = max_fn_num + len(notes) + 1
+    aligned_zis = sorted(aligned)
+    for zi, zinfo in enumerate(fn_zones):
+        if zi in aligned or not zinfo.body_last:
+            continue
+        marker, clean_body = _strip_fn_prefix(zinfo.fn_text)
+        if not marker or not clean_body:
+            continue
+        bl_norm = _norm(zinfo.body_last[-32:])
+        if len(bl_norm) < 8:
+            continue
+        prev_zi = max((az for az in aligned_zis if az < zi), default=None)
+        next_zi = min((az for az in aligned_zis if az > zi), default=None)
+        lo_b = aligned[prev_zi][1] + 1 if prev_zi is not None else 0
+        hi_b = aligned[next_zi][0] if next_zi is not None else len(blocks)
+        for b_idx in range(lo_b, hi_b):
+            if b_idx in is_fn_block or _is_special_block(blocks[b_idx]):
+                continue
+            if bl_norm[-14:] not in _norm(blocks[b_idx]):
+                continue
+            fid = f"fn-{next_fn_serial}"
+            res = _insert_callout_in_block(blocks[b_idx], marker, fid, 0, in_manzum=(b_idx in manzum))
+            if res is not None:
+                blocks[b_idx], _ = res
+                attached_defs[b_idx].append(f"[^{fid}]: {clean_body}")
+                next_fn_serial += 1
+                break
 
     # Build surviving body sequence and rejoin split prose paragraphs
     surviving: list[tuple[int, str, bool]] = []
@@ -894,6 +1032,39 @@ def upgrade_footnotes_to_epub3(html_text: str) -> str:
         _repl_ref,
         html_text,
     )
+
+    fn_meta: dict[str, tuple[str, str, int]] = {}
+    div_m = _FN_DIV_RE.search(html_text)
+    if div_m:
+        parser = lxml_html.HTMLParser(encoding="utf-8")
+        ol_probe = lxml_html.fragment_fromstring(f"<ol>{div_m.group(1)}</ol>", parser=parser)
+        for idx, li in enumerate(ol_probe.findall("li"), 1):
+            raw_li_id = li.get("id") or f"fn:{idx}"
+            raw_key = raw_li_id.split(":", 1)[1] if ":" in raw_li_id else raw_li_id
+            fn_id = _ncname_id(raw_li_id)
+            ref_id = _ncname_id(f"fnref:{raw_key}")
+            fn_meta[raw_key] = (ref_id, fn_id, idx)
+
+    if fn_meta and "[^" in html_text:
+        seen_ref_ids: set[str] = set(re.findall(r'\bid="([^"]+)"', html_text))
+
+        def _repl_raw_marker(m: re.Match) -> str:
+            key = m.group(1)
+            if key not in fn_meta:
+                return m.group(0)
+            base_ref, fn_id, idx = fn_meta[key]
+            ref_id = base_ref
+            n = 2
+            while ref_id in seen_ref_ids:
+                ref_id = f"{base_ref}-{n}"
+                n += 1
+            seen_ref_ids.add(ref_id)
+            return (
+                f'<a class="footnote-ref" epub:type="noteref" role="doc-noteref" '
+                f'id="{ref_id}" href="#{fn_id}"><sup>{idx}</sup></a>'
+            )
+
+        html_text = re.sub(r"\[\^([^\]]+)\]", _repl_raw_marker, html_text)
 
     def _repl_div(m: re.Match) -> str:
         parser = lxml_html.HTMLParser(encoding="utf-8")
