@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import unicodedata
 from collections import Counter, defaultdict
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -15,6 +16,7 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_raw
 import yaml
 
+# @start PDF-MD-GLYPH
 _CACHE = Path("/tmp/glyph_repair_ocr.json")
 _MODEL_REPO = "PaddlePaddle/latin_PP-OCRv5_mobile_rec_onnx"
 _MODEL_COMMIT = "89d3a50e2c27e2e7cceeab0e944c25c807d5db4f"
@@ -39,6 +41,23 @@ _WORD = re.compile(r"[A-Za-zÇĞİÖŞÜçğıöşüİıÂâÊêÎîÔôÛû'’
 _ABBR = re.compile(r"[A-Za-zÇĞİÖŞÜçğıöşüİı]+\.'[A-Za-zÇĞİÖŞÜçğıöşüİı]+")
 _SUP = re.compile(r"<sup>\s*(\d+)\s*</sup>", re.I)
 _LETTERS = re.compile(r"[^A-Za-zÇĞİÖŞÜçğıöşüİı]+")
+_TR_LATIN_CHAR = re.compile(r"[A-Za-zÇĞİÖŞÜçğıöşüİıÂâÊêÎîÔôÛû]")
+_GREEK_CHAR = re.compile(r"[\u0370-\u03ff\u1f00-\u1fff]")
+
+
+def _has_foreign_letters(text: str) -> bool:
+    for tok in text.split():
+        letters = [c for c in tok if c.isalpha()]
+        if not letters or all(_GREEK_CHAR.match(c) for c in letters):
+            continue
+        if any(not _TR_LATIN_CHAR.match(c) for c in letters):
+            return True
+    return False
+
+
+def _ascii_fold(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", text.replace("ı", "i").replace("İ", "i").casefold())
+    return "".join(c for c in nfkd if not unicodedata.combining(c) and c.isalnum())
 
 
 class RepairReport:
@@ -99,7 +118,7 @@ def _ok(src, dst):
     dst = dst.strip()
     if not dst or not (len(src) - 4 <= len(dst) <= len(src) + 2):
         return False
-    if _BAD.search(dst):
+    if _BAD.search(dst) or _has_foreign_letters(dst):
         return False
     return bool(_WORD.fullmatch(dst.strip(_EDGE)) or _ABBR.fullmatch(dst))
 
@@ -154,9 +173,12 @@ def _scan_pdf_open(pdf):
     for pi, page in enumerate(pdf):
         tp = page.get_textpage()
         W, H = page.get_size()
+        n_chars = tp.count_chars()
+        full_txt = tp.get_text_range(0, n_chars) if n_chars else ""
+        fast_txt = len(full_txt) == n_chars
         cur = []
-        for i in range(tp.count_chars()):
-            ch = tp.get_text_range(i, 1)
+        for i in range(n_chars):
+            ch = full_txt[i] if fast_txt else tp.get_text_range(i, 1)
             if ch in "\r\n":
                 if cur:
                     raw_lines.append((pi, W, H, cur))
@@ -175,6 +197,12 @@ def _scan_pdf_open(pdf):
             raw_lines.append((pi, W, H, cur))
             for fn in {c[2] for c in cur if c[0] != " " and c[2]}:
                 font_counts[fn] += 1
+
+    page_boxes = defaultdict(list)
+    for pi, _, _, cur in raw_lines:
+        ns = [b for ch, b, _ in cur if ch != " " and b[2] > b[0]]
+        if ns:
+            page_boxes[pi].append((min(b[0] for b in ns), min(b[1] for b in ns), max(b[2] for b in ns), max(b[3] for b in ns)))
 
     rare_fonts = {fn for fn, cnt in font_counts.items() if fn and cnt <= _RARE_MAX_LINES}
     jobs = []
@@ -230,8 +258,21 @@ def _scan_pdf_open(pdf):
         y0 = min(b[1] for _, b, _ in non_space)
         x1 = max(b[2] for _, b, _ in non_space)
         y1 = max(b[3] for _, b, _ in non_space)
-        pad = 1.5
-        crop = (max(0.0, x0 - pad), max(0.0, y0 - pad), max(0.0, W - (x1 + pad)), max(0.0, H - (y1 + pad)))
+        yc = 0.5 * (y0 + y1)
+        gap_above = min(
+            (oy0 - y1 for ox0, oy0, ox1, oy1 in page_boxes[pi]
+             if ox1 >= x0 - 3.0 and ox0 <= x1 + 3.0 and 0.5 * (oy0 + oy1) > yc + 2.0 and oy0 >= y1 - 0.5),
+            default=10.0,
+        )
+        gap_below = min(
+            (y0 - oy1 for ox0, oy0, ox1, oy1 in page_boxes[pi]
+             if ox1 >= x0 - 3.0 and ox0 <= x1 + 3.0 and 0.5 * (oy0 + oy1) < yc - 2.0 and oy1 <= y0 + 0.5),
+            default=10.0,
+        )
+        pad_x = 3.0
+        pad_top = max(1.5, min(4.0, 0.42 * gap_above))
+        pad_bot = max(1.5, min(3.5, 0.42 * gap_below))
+        crop = (max(0.0, x0 - pad_x), max(0.0, y0 - pad_bot), max(0.0, W - (x1 + pad_x)), max(0.0, H - (y1 + pad_top)))
         if min(x1 - x0, y1 - y0) < 1 or crop[0] + crop[2] >= W - 0.5 or crop[1] + crop[3] >= H - 0.5:
             continue
         jobs.append(LineJob(raw, norm, pi, crop, n_boxes, rare, frozenset(filter(None, bad_words))))
@@ -301,15 +342,21 @@ def _needs_surya(job, text, conf):
     ns_ocr = len(re.sub(r"\s+", "", clean))
     if not (0.65 * job.n_boxes <= ns_ocr <= 1.45 * job.n_boxes):
         return True
-    if any(_bad(w) for w in clean.split()):
+    if _has_foreign_letters(clean) or any(_bad(w) for w in clean.split()):
         return True
     return SequenceMatcher(None, job.norm.casefold(), clean.casefold()).ratio() < (0.48 if job.rare_font else 0.76)
 
 
 def _recognize_jobs(pdf_path, jobs):
     cache = json.loads(_CACHE.read_text()) if _CACHE.exists() else {}
-    keys = [hashlib.sha1(j.raw.encode()).hexdigest() for j in jobs]
-    miss_idx = [i for i, k in enumerate(keys) if k not in cache]
+    keys = [
+        hashlib.sha1(f"{j.raw}|{tuple(round(c, 1) for c in j.crop_box)}".encode()).hexdigest()
+        for j in jobs
+    ]
+    miss_idx = [
+        i for i, k in enumerate(keys)
+        if k not in cache or (_has_foreign_letters(cache[k]) and f"{k}:s" not in cache)
+    ]
     if miss_idx:
         pdf = pdfium.PdfDocument(pdf_path)
         try:
@@ -331,6 +378,7 @@ def _recognize_jobs(pdf_path, jobs):
                     preds = rec([im for _, im in chunk], bboxes=[[[0, 0, im.width, im.height]] for _, im in chunk])
                     for (i, _), pred in zip(chunk, preds):
                         cache[keys[i]] = " ".join(ln.text for ln in pred.text_lines).strip()
+                        cache[f"{keys[i]}:s"] = "1"
                     _CACHE.write_text(json.dumps(cache, ensure_ascii=False))
             _CACHE.write_text(json.dumps(cache, ensure_ascii=False))
         finally:
@@ -342,7 +390,7 @@ def _valid_line_ocr(job, ocr_clean):
     ns_ocr = re.sub(r"\s+", "", ocr_clean)
     if not ns_ocr or not (0.65 * job.n_boxes <= len(ns_ocr) <= 1.45 * job.n_boxes):
         return False
-    if any(_bad(w) for w in ocr_clean.split()):
+    if _has_foreign_letters(ocr_clean) or any(_bad(w) for w in ocr_clean.split()):
         return False
     ns_src = re.sub(r"\s+", "", job.norm)
     r = SequenceMatcher(None, ns_src.casefold(), ns_ocr.casefold()).ratio()
@@ -352,20 +400,23 @@ def _valid_line_ocr(job, ocr_clean):
 def _replace_standalone_lines(md, line_map):
     if not line_map:
         return md, {}
+    fold_map = {_ascii_fold(k): v for k, v in line_map.items() if _ascii_fold(k)}
     applied, out_lines = {}, []
     for line in md.splitlines():
         m_head = re.match(r"^(#{1,6}\s+)(.+?)(\s*)$", line)
         m_cell = re.match(r"^(\|\s*)([^|]+?)(\s*\|\s*\d*\s*\|)$", line)
         if m_head:
             body = m_head.group(2).strip()
-            if body in line_map and line_map[body] != body:
-                applied[body] = line_map[body]
-                line = f"{m_head.group(1)}{line_map[body]}{m_head.group(3)}"
+            repl = line_map.get(body) or (fold_map.get(_ascii_fold(body)) if _has_foreign_letters(body) else None)
+            if repl and repl != body:
+                applied[body] = repl
+                line = f"{m_head.group(1)}{repl}{m_head.group(3)}"
         elif m_cell:
             body = m_cell.group(2).strip()
-            if body in line_map and line_map[body] != body:
-                applied[body] = line_map[body]
-                line = f"{m_cell.group(1)}{line_map[body]}{m_cell.group(3)}"
+            repl = line_map.get(body) or (fold_map.get(_ascii_fold(body)) if _has_foreign_letters(body) else None)
+            if repl and repl != body:
+                applied[body] = repl
+                line = f"{m_cell.group(1)}{repl}{m_cell.group(3)}"
         out_lines.append(line)
     return "\n".join(out_lines) + ("\n" if md.endswith("\n") else ""), applied
 
@@ -406,7 +457,15 @@ def _context_phrases(sw, dw):
         if tag != "replace" or i2 - i1 != 1 or j2 - j1 != 1:
             continue
         a, b = sw[i1], dw[j1]
-        if a == b or _bad(a) or "\ufffd" in a:
+        if (
+            a == b
+            or _bad(a)
+            or "\ufffd" in a
+            or _bad(b)
+            or _has_foreign_letters(b)
+            or re.search(r"[A-Za-zÇĞİÖŞÜçğıöşüİı]\d+$", a.strip(_EDGE))
+            or not _ok(_core(a), _tidy(a, b))
+        ):
             continue
         if i1 > 0 and j1 > 0 and sw[i1 - 1] == dw[j1 - 1]:
             phrases.append((f"{sw[i1 - 1]} {a}", f"{dw[j1 - 1]} {b}"))
@@ -420,7 +479,8 @@ def _flat(text):
 
 
 def _apply_one(md, bad, good):
-    boundary = lambda token: rf"(?<!\w){re.escape(token)}(?!\w)"
+    def boundary(token):
+        return rf"(?<!\w){re.escape(token)}(?!\w)"
 
     def sub(token, repl, text):
         return re.sub(boundary(token), lambda _m: repl, text)
@@ -451,6 +511,34 @@ def _fffd_patches(src, dst):
     return patches
 
 
+def _restore_pdf_clean_context(md, jobs, applied):
+    needs = {
+        tok for tok in md.split()
+        if _has_foreign_letters(tok) or re.search(r"[A-Za-zÇĞİÖŞÜçğıöşü]{3,}ı\d+$", tok.strip(_EDGE))
+    }
+    if not needs:
+        return md
+    for job in jobs:
+        sw = job.norm.split()
+        for i, src_w in enumerate(sw):
+            if _bad(src_w) or _has_foreign_letters(src_w) or "\ufffd" in src_w:
+                continue
+            for bad_tok in list(needs):
+                both_br = bad_tok.startswith("[") and src_w.startswith("[")
+                sim = SequenceMatcher(None, _ascii_fold(bad_tok), _ascii_fold(src_w)).ratio()
+                if not both_br and sim < 0.70:
+                    continue
+                if i > 0 and f"{sw[i - 1]} {bad_tok}" in md:
+                    md = md.replace(f"{sw[i - 1]} {bad_tok}", f"{sw[i - 1]} {src_w}", 1)
+                    applied[f"{sw[i - 1]} {bad_tok}"] = f"{sw[i - 1]} {src_w}"
+                    needs.discard(bad_tok)
+                elif i + 1 < len(sw) and f"{bad_tok} {sw[i + 1]}" in md:
+                    md = md.replace(f"{bad_tok} {sw[i + 1]}", f"{src_w} {sw[i + 1]}", 1)
+                    applied[f"{bad_tok} {sw[i + 1]}"] = f"{src_w} {sw[i + 1]}"
+                    needs.discard(bad_tok)
+    return md
+
+
 def _splice_markdown(md, jobs, ocrs):
     line_map = {}
     for job, ocr in zip(jobs, ocrs):
@@ -459,6 +547,7 @@ def _splice_markdown(md, jobs, ocrs):
             line_map[job.norm.strip()] = oc.strip()
 
     out, applied = _replace_standalone_lines(md, line_map)
+    out = _restore_pdf_clean_context(out, jobs, applied)
     votes, phrase_votes = defaultdict(Counter), defaultdict(Counter)
     unresolved = []
 
@@ -506,7 +595,7 @@ def _splice_markdown(md, jobs, ocrs):
         if SequenceMatcher(None, job.norm, oc).ratio() < 0.72:
             continue
         for bad, good in _fffd_patches(job.norm, oc):
-            if bad in out and good and not any(_bad(w) for w in good.split()):
+            if bad in out and good and not _has_foreign_letters(good) and not any(_bad(w) for w in good.split()):
                 out = out.replace(bad, good, 1)
                 applied[bad] = good
 
@@ -522,3 +611,4 @@ def repair_markdown(pdf_path, markdown):
     ocrs = _recognize_jobs(pdf_path, jobs)
     out, applied, unresolved = _splice_markdown(markdown, jobs, ocrs)
     return out, RepairReport(len(jobs), applied, unresolved)
+# @end PDF-MD-GLYPH
