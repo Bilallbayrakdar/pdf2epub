@@ -88,8 +88,8 @@ def _norm_pdf(text):
 
 
 def _norm_ocr(text):
-    text = re.sub(r"</?br\s*/?>", "", text, flags=re.I)
-    return text.replace("â", "a").replace("î", "i")
+    text = re.sub(r"</?(?:br|i|b|u|em|strong|sup|sub|del|s|mark|span|math)\s*/?>", "", text, flags=re.I)
+    return text.replace("â", "a").replace("î", "i").replace("Î", "İ")
 
 
 def _bad(word):
@@ -279,6 +279,16 @@ def _scan_pdf_open(pdf):
     return jobs
 
 
+def _effective_cpus() -> int:
+    try:
+        q, p = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        if q != "max":
+            return max(1, min(os.cpu_count() or 4, math.ceil(int(q) / int(p))))
+    except Exception:
+        pass
+    return max(1, min(16, os.cpu_count() or 4))
+
+
 def _load_onnx():
     global _ONNX_STATE
     if _ONNX_STATE is None:
@@ -290,7 +300,7 @@ def _load_onnx():
         cfg = yaml.safe_load(Path(cfg_path).read_text(encoding="utf-8"))
         chars = list(cfg["PostProcess"]["character_dict"])
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = min(16, os.cpu_count() or 4)
+        opts.intra_op_num_threads = min(8, _effective_cpus())
         sess = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
         out_classes = sess.get_outputs()[0].shape[-1]
         vocab = [""] + chars + ([" "] if not isinstance(out_classes, int) or out_classes > len(chars) + 1 else [])
@@ -353,6 +363,15 @@ def _recognize_jobs(pdf_path, jobs):
         hashlib.sha1(f"{j.raw}|{tuple(round(c, 1) for c in j.crop_box)}".encode()).hexdigest()
         for j in jobs
     ]
+    migrated = False
+    for j, k in zip(jobs, keys):
+        if k not in cache:
+            lk = hashlib.sha1(j.raw.encode()).hexdigest()
+            if lk in cache and _valid_line_ocr(j, _norm_ocr(cache[lk])):
+                cache[k] = cache[lk]
+                migrated = True
+    if migrated:
+        _CACHE.write_text(json.dumps(cache, ensure_ascii=False))
     miss_idx = [
         i for i, k in enumerate(keys)
         if k not in cache or (_has_foreign_letters(cache[k]) and f"{k}:s" not in cache)
@@ -368,10 +387,14 @@ def _recognize_jobs(pdf_path, jobs):
                     surya_todo.append((i, pdf[jobs[i].page_idx].render(scale=5, crop=jobs[i].crop_box).to_pil().convert("RGB")))
                 else:
                     cache[keys[i]] = txt
+            if len(surya_todo) < len(miss_idx):
+                _CACHE.write_text(json.dumps(cache, ensure_ascii=False))
             if surya_todo:
+                import torch
                 from surya.foundation import FoundationPredictor
                 from surya.recognition import RecognitionPredictor
 
+                torch.set_num_threads(_effective_cpus())
                 rec = RecognitionPredictor(FoundationPredictor())
                 for s in range(0, len(surya_todo), 16):
                     chunk = surya_todo[s:s + 16]
@@ -401,22 +424,39 @@ def _replace_standalone_lines(md, line_map):
     if not line_map:
         return md, {}
     fold_map = {_ascii_fold(k): v for k, v in line_map.items() if _ascii_fold(k)}
+    fold_case = {(_ascii_fold(k), v.isupper()): v for k, v in line_map.items() if _ascii_fold(k)}
+
+    def _lookup(body: str) -> str | None:
+        if body in line_map:
+            return line_map[body]
+        if _has_foreign_letters(body) or "Î" in body:
+            af = _ascii_fold(body)
+            return fold_case.get((af, body.isupper())) or fold_map.get(af)
+        return None
+
     applied, out_lines = {}, []
     for line in md.splitlines():
         m_head = re.match(r"^(#{1,6}\s+)(.+?)(\s*)$", line)
         m_cell = re.match(r"^(\|\s*)([^|]+?)(\s*\|\s*\d*\s*\|)$", line)
         if m_head:
             body = m_head.group(2).strip()
-            repl = line_map.get(body) or (fold_map.get(_ascii_fold(body)) if _has_foreign_letters(body) else None)
+            repl = _lookup(body)
             if repl and repl != body:
                 applied[body] = repl
                 line = f"{m_head.group(1)}{repl}{m_head.group(3)}"
         elif m_cell:
             body = m_cell.group(2).strip()
-            repl = line_map.get(body) or (fold_map.get(_ascii_fold(body)) if _has_foreign_letters(body) else None)
+            repl = _lookup(body)
             if repl and repl != body:
                 applied[body] = repl
                 line = f"{m_cell.group(1)}{repl}{m_cell.group(3)}"
+        else:
+            body = line.strip()
+            if body and len(body) <= 80 and body.isupper():
+                repl = _lookup(body) or (body.replace("Î", "İ") if "Î" in body else None)
+                if repl and repl != body:
+                    applied[body] = repl
+                    line = repl
         out_lines.append(line)
     return "\n".join(out_lines) + ("\n" if md.endswith("\n") else ""), applied
 
@@ -457,6 +497,7 @@ def _context_phrases(sw, dw):
         if tag != "replace" or i2 - i1 != 1 or j2 - j1 != 1:
             continue
         a, b = sw[i1], dw[j1]
+        ca, cb = _core(a), _tidy(a, b)
         if (
             a == b
             or _bad(a)
@@ -464,9 +505,16 @@ def _context_phrases(sw, dw):
             or _bad(b)
             or _has_foreign_letters(b)
             or re.search(r"[A-Za-zÇĞİÖŞÜçğıöşüİı]\d+$", a.strip(_EDGE))
-            or not _ok(_core(a), _tidy(a, b))
+            or not _ok(ca, cb)
         ):
             continue
+        if "-" not in a:
+            if ("ı" in ca and "i" in cb and cb.count("ı") < ca.count("ı")) or ("İ" in ca and cb.count("İ") < ca.count("İ")):
+                continue
+            if ("'" in a and "'" not in b) or (ca.isalpha() and len(cb) < len(ca) and not ("rn" in ca and ca[0].isupper())):
+                continue
+            if "rn" in ca and ca.islower() and "rn" not in cb:
+                continue
         if i1 > 0 and j1 > 0 and sw[i1 - 1] == dw[j1 - 1]:
             phrases.append((f"{sw[i1 - 1]} {a}", f"{dw[j1 - 1]} {b}"))
         elif i1 + 1 < len(sw) and j1 + 1 < len(dw) and sw[i1 + 1] == dw[j1 + 1]:

@@ -120,6 +120,7 @@ def detect_verse_step(text: str, default_step: int = 5) -> int | None:
 
 def _normalize_verse_body(body: str) -> str:
     body = _RUNNING_HDR.sub("", body)
+    body = re.sub(r"\s*<br\s*/?>\s*", " ", body, flags=re.I)
     # Strip blockquote markers `> ` created by Marker on indented dialogue verses
     body = re.sub(r"(?m)^[ \t]*>[ \t]*", "", body)
     # Unwrap non-digit letter/quote superscript OCR artifacts (`<sup>K</sup>ydanlara` -> `Kydanlara`, `<sup>&quot;</sup>` -> `"`)

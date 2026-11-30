@@ -30,14 +30,18 @@ Packages a directory of Markdown files and images into an EPUB 3 zip. Pre-render
   4. Strip any `![alt](...)` lines inside the `İçindekiler` section range so `İçindekiler` contains no clickable/zoomable images.
 - **Constraint:** Unreferenced or dimension-filtered images must not be copied into `OPS/images/` or listed in `package.opf`.
 
-### [MD-EPUB-TOC] Align TOC and reconcile chapter titles
-- **Intent:** Link every `İçindekiler` entry to its body heading and reconcile OCR-damaged chapter titles bidirectionally between metadata (`TOC.xhtml`/`toc.ncx`), in-book `İçindekiler`, and body headings.
+### [MD-EPUB-TOC] Align TOC or synthesize TOC-less chapter navigation
+- **Intent:** Link every `İçindekiler` entry to its body heading when a printed TOC exists, or synthesize chapter anchors (`{: #ch-NNN}`) and `TocEntry` navigation from structural body headings while stripping repeating running headers when no printed `İçindekiler` exists.
 - **Logic:**
   1. Locate `# İçindekiler` and end the TOC region before the first heading whose next non-blank, non-image, non-rule, non-heading line is body prose rather than a TOC table or page-pair line.
-  2. Parse TOC rows, merging wrapped multi-row table continuations and detaching glued Roman or Arabic page numbers from titles while preserving hierarchical TOC levels (e.g. `ODYSSEİA` / `EKLER` / part headers above child chapters).
-  3. Build candidate body chapter targets after `İçindekiler`, pairing consecutive `# <Roman>. Bölüm` + `## <Subtitle>` headings as a composite target and ignoring mid-chapter running headers and summary subheadings.
-  4. Align TOC entries monotonically to body targets via dynamic programming scored by word-set and fuzzy character similarity so a noisy or reordered TOC row cannot skip subsequent chapters.
-    5. Reconcile each matched `(TOC title, body heading)` pair token-by-token and Roman-prefix-by-sequence, choosing clean alphabetic tokens over OCR-corrupted tokens (`*`, `/`, stray digits, broken Roman numerals, `rn`/`nn`/`lan` confusions) and writing the canonical title back to the `TocEntry`, the in-book `İçindekiler` link, and the body heading(s) while preserving any inline `[^fn-...]` footnote callout attached to the heading.
+  2. When `# İçindekiler` is present:
+     - Parse TOC rows, merging wrapped multi-row table continuations and detaching glued Roman or Arabic page numbers from titles while preserving hierarchical TOC levels (e.g. `ODYSSEİA` / `EKLER` / part headers above child chapters).
+     - Build candidate body chapter targets after `İçindekiler`, pairing consecutive `# <Roman>. Bölüm` + `## <Subtitle>` headings as a composite target and ignoring mid-chapter running headers and summary subheadings.
+     - Align TOC entries monotonically to body targets via dynamic programming scored by word-set and fuzzy character similarity, and reconcile each matched `(TOC title, body heading)` pair token-by-token and Roman-prefix-by-sequence, writing the canonical title back to the `TocEntry`, in-book `İçindekiler` link, and body heading(s) while preserving any attached `[^fn-...]` callout.
+  3. When no `# İçindekiler` heading exists (`start is None` and no `{: #ch-\d+}` anchors exist yet):
+     - Identify repeating running page headers from PDF page-top line frequencies (`>= 3` pages when `pdf_path` is provided) and repeated Markdown heading fuzzy keys (`>= 3` occurrences across the document, matching OCR-damaged variants at `SequenceMatcher >= 0.76`), and detect the end of frontmatter title/copyright/imprint pages (`ISBN`, `BASKI`, `Sertifika No`, publisher address/tel lines, and half-title repeats).
+     - Drop repeating running-header headings that interrupt body or `manzum` flow, while preserving a single frontmatter essay heading only if it appears in prose frontmatter after terminal punctuation prior to the first numbered book/chapter.
+     - Collapse standalone part-title divider headings that sit immediately above `# I. Kitap|Bölüm` (separated only by blanks, rules, or images), tag each surviving top-level `# ` structural chapter after the imprint block (`# <EssayTitle>`, `# <Roman/Digit>. Kitap|Bölüm`, and back-matter `# <Appendix/SeriesTitle>` when multi-chapter structure `>= 2` exists) with `{: #ch-001}..{: #ch-NNN}`, and return the corresponding `TocEntry` list without inserting a synthetic in-page TOC table.
 
 ### [MD-EPUB-HEAD] Normalize chapter and subsection heading hierarchy
 - **Intent:** Ensure consistent heading levels across chapters and peer subsections without level jumps, running-header interruptions, or dialogue/glossary lines mis-tagged as headings.
@@ -45,7 +49,7 @@ Packages a directory of Markdown files and images into an EPUB 3 zip. Pre-render
   1. Mask fenced code blocks and preserve pre-TOC frontmatter headings (prior to `{: #icindekiler}` or `{: #ch-001}` when TOC anchors exist).
   2. Normalize every TOC-anchored chapter heading (`{: #icindekiler}` or `{: #ch-\d+}`) to `#` (`<h1>`), keeping paired `# <Roman>. Bölüm {: #ch-\d+}` + `## <Subtitle>` intact, and tag any trailing unanchored `# <BookTitle>` back-cover heading near EOF (matching a pre-TOC frontmatter heading or document title slug) with `{: #arka-kapak}` so it splits onto its own final spine page.
   3. Within each anchored chapter section (bounded by `{: #(?:icindekiler|arka-kapak|ch-\d+)}` when anchors exist, or `# ` otherwise):
-     - Drop unanchored running page headers whose normalized title duplicates the enclosing chapter heading (`SequenceMatcher >= 0.85`).
+     - Drop unanchored running page headers whose fuzzy key matches the enclosing chapter heading (`SequenceMatcher >= 0.85`), any document-wide repeating heading cluster (`>= 3` occurrences across the Markdown at `SequenceMatcher >= 0.76`), or pre-anchor frontmatter author/title headings (`SequenceMatcher >= 0.78`) when preceded by non-terminal prose or inside `manzum` chapters.
      - Demote unanchored quoted dialogue headings (`"..."` / `“...”` / `'...'` or quote-initial ending in `!?….,`) to plain paragraphs, and demote `\bBkz\.\s+\S` glossary cross-reference headings to `- ` list items when adjacent to list entries (or plain paragraphs otherwise).
      - Normalize all remaining unanchored internal subheadings uniformly to `##` (`<h2>`), using `###` (`<h3>`) only for child subheadings beneath back-to-back category + subcategory heading pairs.
 
@@ -58,21 +62,20 @@ Packages a directory of Markdown files and images into an EPUB 3 zip. Pre-render
   4. Style `.footnote-ref`, `section.footnotes`, and `aside.footnote` in the default stylesheet with smaller font size, compact margins, and a subtle horizontal divider rule.
 
 ### [MD-EPUB-VERSE] Detect manzum chapters and format sequence-verified line numbers
-- **Intent:** Detect poem/`manzum` sections, infer their margin line-number frequency, and extract/repair every expected counter into a dedicated margin column.
+- **Intent:** Detect poem/`manzum` sections, unwrap 2-column verse-counter tables, relocate right-margin counter dumps via PDF `y`-alignment (with Markdown fallback), and render every expected counter into a dedicated margin column without resetting at running headers or colliding with footnotes.
 - **Logic:**
-  1. Inspect each chapter section for ascending runs (`>= 5` occurrences) of periodic counters; leave prose chapters untouched.
-  2. Infer the counter frequency `step` from the mode of positive differences between clean counters (default `5`).
-  3. Strip inline `<sup>`/`</sup>` wrappers around counter digits and scan forward from `prev` (starting at `0`) for `expected = prev + step` before `expected + 2 * step`, matching:
-     - exact, whitespace-split, or word-glued digits (`1 1 5` -> `115`, `175İlk` -> `175` + `İlk`),
-     - OCR character confusions (`0<->O/o`, `1<->l/I/ı`, `5<->S`, e.g. `5 O` -> `50`, `l 7 5` -> `275`),
-     - margin-clipped leading hundreds digits at line/list starts (`- 65` after `160` -> `165`).
-  4. When `expected + step` appears with `expected` omitted at a page break, place `expected` at the midpoint paragraph/clause boundary between `prev` and `expected + step`.
-  5. Render each verse unit as `<p class="verse"><span class="verse-ln">...</span><span class="verse-body">...</span></p>`.
+  1. Partition input at anchored chapter boundaries (`{: #(?:icindekiler|arka-kapak|ch-\d+)}`) when anchors exist (or `# ` / `## <Roman>. Bölüm` on unanchored snippets), unwrap any remaining 2-column `[verse_line | counter]` Markdown tables, strip repeating running headers inside each section, and mask Markdown footnote callouts (`[^...]`) and definitions (`[^...]: ...`) so footnote IDs never collide with verse counters.
+  2. Inspect each chapter section for ascending runs (`>= 5` occurrences) of periodic counters; leave prose chapters untouched, and infer the counter frequency `step` from the mode of positive differences between clean counters (default `5`).
+  3. Relocate right-margin end-of-page counter cluster dumps (`>= 3` consecutive ascending multiples of `step` such as `40 45 50 55 60 65` or OCR-split `1 45 1 50 1 55 1 60 165 1 70` grouped together):
+     - When `pdf_path` is provided, match each right-margin counter's PDF `y`-coordinate (`x0 > 0.72 * W`) to the verse line at the same `y`-coordinate (`|y_line - y_num| <= 5 pt`) on that page and splice the counter immediately before that line's text in the Markdown block while removing the dumped cluster.
+     - When `pdf_path` is unavailable, strip the trailing cluster dump and insert its `k` counters at proportional clause/line boundaries across the block.
+  4. Strip inline `<sup>`/`</sup>` wrappers around counter digits and scan forward from `prev` (starting at `0`) for `expected = prev + step` before `expected + 2 * step`, matching exact, whitespace-split, or word-glued digits (`1 1 5` -> `115`, `175İlk` -> `175` + `İlk`), OCR character confusions (`0<->O/o`, `1<->l/I/ı`, `5<->S`), and margin-clipped leading hundreds digits at line/list starts (`- 65` after `160` -> `165`).
+  5. When `expected + step` appears with `expected` omitted at a page break, place `expected` at the midpoint paragraph/clause boundary between `prev` and `expected + step`, and render each verse unit as `<p class="verse"><span class="verse-ln">...</span><span class="verse-body">...</span></p>`.
 
 ### [MD-EPUB-CHAP] Render a chapter
 - **Intent:** Turn one Markdown chapter or spine slice into a valid XHTML document with MathML, normalized headings, and EPUB 3 footnotes without HTML-extractor offset corruption.
 - **Logic:**
-  1. Sanitize `marker-pdf` split entities and unbalanced inline tags (`[PDF-MD-CLEAN]`), link/reconcile `İçindekiler` when present (`[MD-EPUB-TOC]`), filter decorative images (`[MD-EPUB-IMG]`), normalize chapter and subsection heading hierarchy while stripping mid-chapter running headers (`[MD-EPUB-HEAD]`), extract bottom-of-page footnotes and rejoin page-break prose splits (`[PDF-MD-FOOT]`, auto-discovering `<work_dir>/<stem>.pdf` or `<work_dir.parent>/<work_dir.name>.pdf` whenever `(work_dir / md_filename).is_file()` is true), and format verse line numbers when `manzum` (`[MD-EPUB-VERSE]`).
+  1. Sanitize `marker-pdf` split entities and unbalanced inline tags (`[PDF-MD-CLEAN]`), link/reconcile `İçindekiler` or synthesize TOC-less chapter anchors passing `pdf_path` when present (`[MD-EPUB-TOC]`), filter decorative images (`[MD-EPUB-IMG]`), normalize chapter and subsection heading hierarchy while stripping mid-chapter running headers (`[MD-EPUB-HEAD]`), extract bottom-of-page footnotes and rejoin page-break prose splits (`[PDF-MD-FOOT]`, auto-discovering `<work_dir>/<stem>.pdf` or `<work_dir.parent>/<work_dir.name>.pdf` whenever `(work_dir / md_filename).is_file()` is true), and format verse line numbers passing `pdf_path` when `manzum` (`[MD-EPUB-VERSE]`).
   2. Render Markdown with `codehilite`, `tables`, `fenced_code`, `footnotes`, and `attr_list` using an offset-safe `HtmlBlockPreprocessor` / `HTMLExtractor` subclass that validates `self.rawdata.startswith("</", start)` in `get_endtag_text` and resets `lineno_start_cache` whenever `HTMLParser.goahead` slices `self.rawdata` before EOF.
   3. Upgrade rendered footnote HTML to EPUB 3 semantic `<a epub:type="noteref">` and `<aside epub:type="footnote">` markup (`[MD-EPUB-FOOT]`), and convert LaTeX `$...$` and `$$...$$` to MathML without altering fenced code blocks.
   4. Wrap the HTML body in an XHTML 1.1 / EPUB 3 document declaring the EPUB and MathML namespaces.
@@ -109,13 +112,13 @@ Expected: `PASS`.
 
 ### [MD-EPUB-TOC]
 ```bash
-. .venv/bin/activate && python -c "from pathlib import Path; from modules.contents_toc import link_contents; md=Path('data/Homeros Odysseia I\u0307s\u0327 Bankas\u0131 Yay\u0131nlar\u0131/Homeros Odysseia I\u0307s\u0327 Bankas\u0131 Yay\u0131nlar\u0131.md').read_text(); out,entries=link_contents(md); anchored=[e for e in entries if e.anchor]; assert len(entries)>=30 and len(anchored)==len(entries), (len(anchored), len(entries)); toc_slice=out.split('{: #icindekiler}',1)[1].split('{: #ch-001}',1)[0]; assert '![' not in toc_slice; print('PASS')"
+. .venv/bin/activate && python -c "from pathlib import Path; from modules.contents_toc import link_contents; md=Path('data/Homeros Odysseia I\u0307s\u0327 Bankas\u0131 Yay\u0131nlar\u0131/Homeros Odysseia I\u0307s\u0327 Bankas\u0131 Yay\u0131nlar\u0131.md').read_text(); out,entries=link_contents(md); anchored=[e for e in entries if e.anchor]; assert len(entries)>=30 and len(anchored)==len(entries), (len(anchored), len(entries)); toc_slice=out.split('{: #icindekiler}',1)[1].split('{: #ch-001}',1)[0]; assert '![' not in toc_slice; tl='# YAZAR ADI\n\n# ESER ADI\n\nISBN 978-0\n\n# Sunuş\n\nGiriş yazısı.\n\n# I. Kitap\n\nBirinci dize.\n\n# Yazar Adı\n\nDevam dizesi.\n\n# Eser Adı\n\nSon dize.\n\n# Yazar Adı\n\n# II. Kitap\n\nİkinci kitap dizesi.\n\n# Eser Adı\n\nBitiş.\n\n# Eser Adı\n\nSon.\n'; tout,tentries=link_contents(tl); assert [e.title for e in tentries]==['Sunuş','I. Kitap','II. Kitap'] and '# Yazar Adı' not in tout and '# Eser Adı' not in tout, (tentries, tout); print('PASS')"
 ```
 Expected: `PASS`.
 
 ### [MD-EPUB-VERSE]
 ```bash
-. .venv/bin/activate && python -c "from modules.verse_lineno import format_verse_line_numbers; s='# I. Bölüm\n\n## S\n\na, 5 b. 10 c, 15 d, 20 e.\n- 25 f\n- 3 O g\n- <sup>3</sup> <sup>5</sup>İlk h\n'; out=format_verse_line_numbers(s); assert all(f'>{n}<' in out for n in (5,10,15,20,25,30,35)) and '>İlk h<' in out; prose='# Önsöz\n\nBu 5 ve 10 sayılı metin düz yazıdır.\n'; assert format_verse_line_numbers(prose)==prose; print('PASS')"
+. .venv/bin/activate && python -c "from modules.verse_lineno import format_verse_line_numbers; s='# I. Bölüm {: #ch-001}\n\n## S\n\na[^fn-15], 5 b. 10 c, 15 d, 20 e.\n- 25 f\n- 3 O g\n- <sup>3</sup> <sup>5</sup>İlk h\n\n| dize yedi | |\n|---|---|\n| dize sekiz | 40 |\n| dize dokuz | 45 |\n\nsatır bir. satır iki. satır üç. 50 55 60\n'; out=format_verse_line_numbers(s); assert all(f'>{n}<' in out for n in (5,10,15,20,25,30,35,40,45,50,55,60)) and '[^fn-15]' in out and '>İlk h<' in out and '|' not in out, out; prose='# Önsöz\n\nBu 5 ve 10 sayılı metin düz yazıdır.\n'; assert format_verse_line_numbers(prose)==prose; print('PASS')"
 ```
 Expected: `PASS`.
 

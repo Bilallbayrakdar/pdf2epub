@@ -110,15 +110,22 @@ def unwrap_verse_counter_tables(markdown_text: str) -> str:
     """Unwrap 2-column [verse | sparse right-margin counter] pipe tables into inline verse text."""
     def _repl(m: re.Match) -> str:
         raw_tbl = m.group(0)
+        preceding = markdown_text[: m.start()]
+        last_head = ""
+        for hm in re.finditer(r"(?m)^#{1,6}\s+(.*)$", preceding):
+            last_head = _ANCHOR_RE.sub("", hm.group(1)).strip()
+        in_book_chap = bool(last_head and _BOOK_CHAP_RE.match(last_head))
+
         rows = [ln.strip() for ln in raw_tbl.strip().splitlines() if ln.strip() and not _PIPE_SEP_ROW.match(ln.strip())]
-        if len(rows) < 3:
+        min_rows = 2 if in_book_chap else 3
+        if len(rows) < min_rows:
             return raw_tbl
         parsed_rows: list[tuple[str, str]] = []
         for r in rows:
             cells = [c.strip() for c in r.strip("|").split("|")]
             if len(cells) > 2 or "](#" in cells[0]:
                 return raw_tbl
-            c1 = cells[0]
+            c1 = re.sub(r"\s*<br\s*/?>\s*", " ", cells[0], flags=re.I).strip()
             c2 = cells[1] if len(cells) == 2 else ""
             if len(c2) > 8:
                 return raw_tbl
@@ -127,7 +134,7 @@ def unwrap_verse_counter_tables(markdown_text: str) -> str:
             return raw_tbl
         empty_cnt = sum(1 for _, c2 in parsed_rows if not c2)
         non_empty = [(idx, c2) for idx, (_, c2) in enumerate(parsed_rows) if c2]
-        if not non_empty or empty_cnt / len(parsed_rows) < 0.30:
+        if not non_empty or (not in_book_chap and empty_cnt / len(parsed_rows) < 0.30):
             return raw_tbl
 
         slot_vals: list[tuple[int, int | None]] = [(slot_i, _parse_ocr_counter(c2)) for slot_i, (_, c2) in enumerate(non_empty)]
@@ -349,12 +356,13 @@ def _align_pdf_fn_zones(
             for pos in range(0, max(1, len(fn_n) - width + 1), step):
                 for idx in gram_idx.get(fn_n[pos : pos + width], ()):
                     hits[idx] += 1
-        seeds = {idx for idx, _ in hits.most_common(45)}
+        seeds = {idx for idx, _ in hits.most_common(20)}
         if len(fn_n) < 28:
             for idx, mn in enumerate(md_norms):
                 if not _is_non_fn_zone_block(blocks[idx]) and mn:
                     if fn_n == mn or (len(fn_n) >= 7 and fn_n in mn and len(mn) <= len(fn_n) * 2 + 15):
                         seeds.add(idx)
+        fn_cmp = fn_n if len(fn_n) <= 700 else fn_n[:350] + fn_n[-350:]
         spans: dict[tuple[int, int], float] = {}
         for idx in seeds:
             for s_i in range(max(0, idx - 3), idx + 1):
@@ -367,7 +375,13 @@ def _align_pdf_fn_zones(
                     acc += md_norms[e_i]
                     if len(acc) > len(fn_n) * 1.45 + 35:
                         break
-                    r = SequenceMatcher(None, fn_n, acc, autojunk=False).ratio()
+                    if 2 * min(len(fn_n), len(acc)) < 0.65 * (len(fn_n) + len(acc)):
+                        continue
+                    acc_cmp = acc if len(acc) <= 700 else acc[:350] + acc[-350:]
+                    sm = SequenceMatcher(None, fn_cmp, acc_cmp, autojunk=False)
+                    if sm.quick_ratio() < 0.65:
+                        continue
+                    r = sm.ratio()
                     if r >= 0.65 and r > spans.get((s_i, e_i), 0.0):
                         spans[(s_i, e_i)] = r
         zone_cands.append(sorted((s_i, e_i, r) for (s_i, e_i), r in spans.items()))
