@@ -18,15 +18,17 @@ _ANCHOR_CHECK = re.compile(r"\{:\s*#(?:icindekiler|arka-kapak|ch-\d+)\s*\}")
 _ANCHOR_SPLIT = re.compile(
     r"(?m)^(?=#{1,6}\s+[^\n]*\{:\s*#(?:icindekiler|arka-kapak|ch-\d+)\s*\})"
 )
-_RUNNING_HDR = re.compile(
-    r"(?m)^#{1,6}\s+[^\n]*$"
+_FENCE_MASK = re.compile(r"(?m)^(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^\1[ \t]*$|\Z)")
+_BOOK_HEAD_RE = re.compile(
+    r"^(?:[IVXLCDM\d]+\.\s*(?:Kitap|Bölüm|Kısım|Sahne)|Kitap\s+[IVXLCDM\d]+|Bölüm\s+[IVXLCDM\d]+)\b",
+    re.I,
 )
-_HEADING_LINE = re.compile(r"^#{1,6}\s+")
+_HEADING_LINE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
 _INDEX_LINE = re.compile(r"(?m)^[0-9.\s]*[A-ZÇĞİÖŞÜ][A-ZÇĞİÖŞÜ0-9\s()'.,/-]{1,45}:\s+.*$")
 _CITATION_PAREN = re.compile(r"\([^)\n]{1,45}\)")
 _FN_DEF_RE = re.compile(r"(?m)^\[\^[^\]]+\]:.*(?:\n+(?:[ \t]{2,}|\t).*)*")
 _FN_REF_RE = re.compile(r"\[\^[^\]]+\]")
-_CLUSTER_CAND_RE = re.compile(r"(?<!\w)[0-9ıIlOoSsZz]{1,4}(?:[ \t]+[0-9ıIlOoSsZz]{1,4}){2,}(?!\w)")
+_CLUSTER_CAND_RE = re.compile(r"(?<!\w)[0-9ıIlOoSsZz]{1,4}(?:(?:[ \t]+|\n)[0-9ıIlOoSsZz]{1,4}){2,}(?!\w)")
 _OCR_DIG_MAP = str.maketrans({"ı": "1", "I": "1", "l": "1", "o": "0", "O": "0", "s": "5", "S": "5", "z": "2", "Z": "2"})
 _PDF_RIGHT_CACHE: dict[str, list[list[tuple[int, str]]]] = {}
 
@@ -90,7 +92,7 @@ def detect_verse_step(text: str, default_step: int = 5) -> int | None:
             cur = val
             length = 1
             for nxt in nums[start_idx + 1 :]:
-                if nxt % step == 0 and cur < nxt <= cur + max(50, step * 8):
+                if nxt % step == 0 and cur < nxt <= cur + max(90, step * 12):
                     cur = nxt
                     length += 1
             if length > chain:
@@ -101,9 +103,11 @@ def detect_verse_step(text: str, default_step: int = 5) -> int | None:
         return None
     best_step = max(chains, key=lambda s: chains[s])
     for finer in sorted(chains):
-        if finer < best_step and best_step % finer == 0 and chains[finer] >= max(5, chains[best_step]):
-            best_step = finer
-            break
+        if finer < best_step and best_step % finer == 0:
+            odd_hits = sum(1 for n in nums if n % finer == 0 and n % best_step != 0)
+            if chains[finer] >= max(5, chains[best_step]) or (odd_hits >= 5 and chains[finer] >= 5):
+                best_step = finer
+                break
 
     best_chain = chains[best_step]
     if best_chain < 5:
@@ -118,8 +122,28 @@ def detect_verse_step(text: str, default_step: int = 5) -> int | None:
     return best_step
 
 
-def _normalize_verse_body(body: str) -> str:
-    body = _RUNNING_HDR.sub("", body)
+def _head_fuzzy(text: str) -> str:
+    s = _ANCHOR_CHECK.sub(" ", text)
+    s = re.sub(r"@@VFN[A-Z]+@@|<[^>]+>|[*_`·\\↓]+", " ", s)
+    s = s.replace("İ", "i").replace("I", "ı").lower()
+    s = s.translate(str.maketrans({"ı": "i", "ş": "s", "ğ": "g", "ü": "u", "ö": "o", "ç": "c", "â": "a", "î": "i", "û": "u", "1": "i", "0": "o"}))
+    return re.sub(r"[^a-z]", "", s)
+
+
+def _normalize_verse_body(body: str, drop_head_keys: set[str] | None = None) -> str:
+    if drop_head_keys:
+        kept_lns: list[str] = []
+        for ln in body.splitlines(keepends=True):
+            hm = _HEADING_LINE.match(ln.strip())
+            if hm:
+                hk = _head_fuzzy(hm.group(2))
+                if hk in drop_head_keys or any(
+                    len(rk) >= 5 and (hk == rk or (abs(len(hk) - len(rk)) <= 3 and sum(a == b for a, b in zip(hk, rk)) >= len(rk) - 2))
+                    for rk in drop_head_keys
+                ):
+                    continue
+            kept_lns.append(ln)
+        body = "".join(kept_lns)
     body = re.sub(r"\s*<br\s*/?>\s*", " ", body, flags=re.I)
     # Strip blockquote markers `> ` created by Marker on indented dialogue verses
     body = re.sub(r"(?m)^[ \t]*>[ \t]*", "", body)
@@ -248,6 +272,7 @@ def _render_inline_md(text: str) -> str:
 
 
 def _verse_p(ln: int | None, body: str) -> str:
+    body = re.sub(r"\bVEMPTYTOKEN\b", "", body)
     body = re.sub(r"^\s*[-–>]\s+", "", body.strip())
     body = re.sub(r"\s+", " ", body).strip()
     if not body and ln is None:
@@ -263,14 +288,18 @@ def _verse_p(ln: int | None, body: str) -> str:
 def _emit_chunk(ln: int | None, chunk: str, out: list[str]) -> None:
     raw_blocks = [b.strip() for b in re.split(r"\n\s*\n|(?m)^(?=[ \t]*-[ \t]+)", chunk) if b.strip()]
     if not raw_blocks:
+        if ln is not None:
+            out.append(_verse_p(ln, ""))
         return
     pending_ln = ln
     for blk in raw_blocks:
-        if _HEADING_LINE.match(blk) or blk.startswith("![") or blk.startswith("|"):
+        if _HEADING_LINE.match(blk) or blk.startswith(("![", "|", "@@VFNDEF", "\x00VFENCE")):
             out.append(blk)
         else:
             out.append(_verse_p(pending_ln, blk))
             pending_ln = None
+    if pending_ln is not None:
+        out.append(_verse_p(pending_ln, ""))
 
 
 def _alpha_code(n: int) -> str:
@@ -439,24 +468,30 @@ def _relocate_right_margin_dumps(body: str, step: int, pdf_pages: list[list[tupl
         body,
     )
     paras = re.split(r"(\n\s*\n)", body)
+    # Merge standalone counter-dump paragraphs into the preceding verse paragraph
+    for pi in range(2, len(paras), 2):
+        st = paras[pi].strip()
+        if st and _CLUSTER_CAND_RE.fullmatch(st) and _parse_counter_cluster(st, step) is not None:
+            prev_pi = next((k for k in range(pi - 2, -1, -2) if paras[k].strip() and not _HEADING_LINE.match(paras[k].strip())), None)
+            if prev_pi is not None:
+                paras[prev_pi] = f"{paras[prev_pi].rstrip()} {st}"
+                paras[pi] = ""
+
     for pi in range(0, len(paras), 2):
         para = paras[pi]
-        while True:
-            found = None
-            for m in _CLUSTER_CAND_RE.finditer(para):
-                seq = _parse_counter_cluster(m.group(0), step)
-                if seq is not None:
-                    found = (m, seq)
-                    break
-            if found is None:
-                break
-            m, counters = found
-            before = para[: m.start()].rstrip()
-            after = para[m.end() :].lstrip()
+        found_clusters: list[tuple[int, int, list[int]]] = []
+        for m in _CLUSTER_CAND_RE.finditer(para):
+            seq = _parse_counter_cluster(m.group(0), step)
+            if seq is not None:
+                found_clusters.append((m.start(), m.end(), seq))
+
+        for c_start, c_end, counters in reversed(found_clusters):
+            before = para[:c_start].rstrip()
+            after = para[c_end:].lstrip()
             clean_para = f"{before} {after}".strip() if (before and after) else (before or after)
             if not clean_para:
-                para = ""
-                break
+                para = "\n\n".join(f"- {c} VEMPTYTOKEN" for c in counters)
+                continue
 
             placed_positions: list[tuple[int, int]] = []
             if pdf_pages:
@@ -487,21 +522,41 @@ def _relocate_right_margin_dumps(body: str, step: int, pdf_pages: list[list[tupl
                     rebuilt = f"{rebuilt[:ins_pos]} {c} {rebuilt[ins_pos:]}".strip()
                 para = re.sub(r"[ \t]{2,}", " ", rebuilt)
             else:
-                # Proportional sentence/word fallback when PDF alignment is unavailable
                 work_before = before if before else clean_para
                 work_after = after if before else ""
                 sent_starts = [0] + [sm.end() for sm in re.finditer(r"[.!?…]\s+", work_before) if sm.end() < len(work_before)]
                 k = len(counters)
+                extra_tail = ""
                 if len(sent_starts) >= k:
                     picks = [sent_starts[(i * len(sent_starts)) // k] for i in range(k)]
+                    inline_ctrs = counters
                 else:
                     word_starts = [wm.start() for wm in re.finditer(r"\S+", work_before)]
-                    picks = [word_starts[min(len(word_starts) - 1, (i * len(word_starts)) // k)] for i in range(k)] if word_starts else [0] * k
+                    if len(word_starts) >= k:
+                        picks = [word_starts[(i * len(word_starts)) // k] for i in range(k)]
+                        inline_ctrs = counters
+                    else:
+                        picks = list(word_starts)
+                        inline_ctrs = counters[: len(picks)]
+                        extra_tail = "\n\n" + "\n\n".join(f"- {c} VEMPTYTOKEN" for c in counters[len(picks) :])
                 rebuilt = work_before
-                for ins_pos, c in reversed(list(zip(picks, counters))):
+                for ins_pos, c in reversed(list(zip(picks, inline_ctrs))):
                     rebuilt = f"{rebuilt[:ins_pos]} {c} {rebuilt[ins_pos:]}".strip()
-                para = re.sub(r"[ \t]{2,}", " ", f"{rebuilt} {work_after}".strip())
+                joined = re.sub(r"[ \t]{2,}", " ", f"{rebuilt} {work_after}".strip())
+                para = f"{joined}{extra_tail}" if extra_tail else joined
         if pdf_pages and para.strip():
+            m_tail_one = re.search(r"(?<=[.!?:…\"”'’)\]])[ \t]+(\d{1,4})[ \t]*$", para)
+            if m_tail_one and int(m_tail_one.group(1)) % step == 0:
+                tc = int(m_tail_one.group(1))
+                trimmed = para[: m_tail_one.start()].rstrip()
+                t_norm = _norm_verse_letters(trimmed)
+                for pg in pdf_pages:
+                    pg_map = dict(pg)
+                    if tc in pg_map and sum(1 for _, vs in pg if _norm_verse_letters(vs)[:12] in t_norm) >= 2:
+                        pos_tc = _locate_verse_line_start(trimmed, pg_map[tc], 0)
+                        if pos_tc is not None and pos_tc < len(trimmed) - 10:
+                            para = re.sub(r"[ \t]{2,}", " ", f"{trimmed[:pos_tc]} {tc} {trimmed[pos_tc:]}").strip()
+                            break
             p_norm = _norm_verse_letters(para)
             for pg in pdf_pages:
                 if sum(1 for _, vs in pg if _norm_verse_letters(vs)[:12] in p_norm) < max(2, len(pg) - 1):
@@ -527,17 +582,30 @@ def _relocate_right_margin_dumps(body: str, step: int, pdf_pages: list[list[tupl
 
 
 # @start MD-EPUB-VERSE-SEQ
-def _format_manzum_section(section: str, step: int, pdf_pages: list[list[tuple[int, str]]] | None = None) -> str:
+def _format_manzum_section(
+    section: str,
+    step: int,
+    pdf_pages: list[list[tuple[int, str]]] | None = None,
+    drop_head_keys: set[str] | None = None,
+) -> str:
     lines = section.splitlines(keepends=True)
     head_end = 0
+    sec_keys = set(drop_head_keys or ())
     while head_end < len(lines):
         s = lines[head_end].strip()
         if not s or _HEADING_LINE.match(s) or s.startswith("!["):
+            if hm := _HEADING_LINE.match(s):
+                hk = _head_fuzzy(hm.group(2))
+                if len(hk) >= 4:
+                    sec_keys.add(hk)
             head_end += 1
         else:
             break
     header = "".join(lines[:head_end])
-    body = _normalize_verse_body("".join(lines[head_end:]))
+    raw_rest = "".join(lines[head_end:])
+    sec_fndefs = re.findall(r"@@VFNDEF[A-Z]+@@", raw_rest)
+    raw_rest = re.sub(r"[ \t]*@@VFNDEF[A-Z]+@@[ \t]*\n*", "\n\n", raw_rest)
+    body = _normalize_verse_body(raw_rest, sec_keys)
     if not body.strip():
         return section
     body = _relocate_right_margin_dumps(body, step, pdf_pages or [])
@@ -616,6 +684,7 @@ def _format_manzum_section(section: str, step: int, pdf_pages: list[list[tuple[i
         # Attach trailing counter to previous verse paragraph if empty tail
         rendered.append(_verse_p(current_ln, " "))
 
+    rendered.extend(sec_fndefs)
     trail = "\n" if section.endswith("\n") else ""
     return header + "\n\n".join(r for r in rendered if r) + trail
 # @end MD-EPUB-VERSE-SEQ
@@ -623,7 +692,15 @@ def _format_manzum_section(section: str, step: int, pdf_pages: list[list[tuple[i
 
 def format_verse_line_numbers(md: str, pdf_path: Path | str | None = None) -> str:
     """Detect manzum sections and extract sequence-verified margin line numbers into a dedicated column."""
-    unwrapped = unwrap_verse_counter_tables(md)
+    fences: dict[str, str] = {}
+
+    def _stash_fence(m: re.Match) -> str:
+        key = f"\x00VFENCE{len(fences)}\x00"
+        fences[key] = m.group(0)
+        return key
+
+    fence_masked = _FENCE_MASK.sub(_stash_fence, md)
+    unwrapped = unwrap_verse_counter_tables(fence_masked)
     placeholders: dict[str, str] = {}
 
     def _mask_def(m: re.Match) -> str:
@@ -639,20 +716,36 @@ def format_verse_line_numbers(md: str, pdf_path: Path | str | None = None) -> st
     masked = _FN_DEF_RE.sub(_mask_def, unwrapped)
     masked = _FN_REF_RE.sub(_mask_ref, masked)
 
+    head_counts: Counter[str] = Counter()
+    for ln in masked.splitlines():
+        if hm := _HEADING_LINE.match(ln.strip()):
+            ct = _ANCHOR_CHECK.sub("", hm.group(2)).strip()
+            if not _BOOK_HEAD_RE.match(ct):
+                hk = _head_fuzzy(ct)
+                if len(hk) >= 4:
+                    head_counts[hk] += 1
+    rep_head_keys = {k for k, cnt in head_counts.items() if cnt >= 2}
+
     splitter = _ANCHOR_SPLIT if _ANCHOR_CHECK.search(masked) else _SECTION_SPLIT
     parts = [p for p in splitter.split(masked) if p]
     if not parts:
-        return unwrapped
-    pdf_pages = _scan_pdf_right_counters(pdf_path)
-    out: list[str] = []
-    for part in parts:
-        step = detect_verse_step(part)
-        if step is not None:
-            out.append(_format_manzum_section(part, step, pdf_pages))
-        else:
-            out.append(part)
-    rendered = "".join(out)
+        rendered = unwrapped
+    else:
+        pdf_pages = _scan_pdf_right_counters(pdf_path)
+        out: list[str] = []
+        for part in parts:
+            if '<p class="verse">' in part:
+                out.append(part)
+                continue
+            step = detect_verse_step(part)
+            if step is not None:
+                out.append(_format_manzum_section(part, step, pdf_pages, rep_head_keys))
+            else:
+                out.append(part)
+        rendered = "".join(out)
     for key, orig in placeholders.items():
+        rendered = rendered.replace(key, orig)
+    for key, orig in fences.items():
         rendered = rendered.replace(key, orig)
     return rendered
 # @end MD-EPUB-VERSE

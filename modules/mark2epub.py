@@ -736,7 +736,25 @@ def render_markdown_spines(
     body_md = _FN_DEF.sub("", markdown_data) if fn_defs else markdown_data
     lines = body_md.splitlines()
 
-    split_points: list[int] = [idx for idx, line in enumerate(lines) if _ANCHOR_ATTR.search(line)]
+    split_points: list[int] = []
+    fence_marker = ""
+    fence_lines: set[int] = set()
+    for idx, line in enumerate(lines):
+        fm = re.match(r"^[ \t]*(`{3,}|~{3,})", line)
+        if fm:
+            tok = fm.group(1)
+            if not fence_marker:
+                fence_marker = tok
+                fence_lines.add(idx)
+                continue
+            if tok[0] == fence_marker[0] and len(tok) >= len(fence_marker) and re.match(rf"^[ \t]*{re.escape(tok[0])}{{{len(fence_marker)},}}[ \t]*$", line):
+                fence_marker = ""
+                fence_lines.add(idx)
+                continue
+        if fence_marker:
+            fence_lines.add(idx)
+        elif _ANCHOR_ATTR.search(line):
+            split_points.append(idx)
     segments: list[list[str]] = []
     if not split_points:
         segments.append(lines)

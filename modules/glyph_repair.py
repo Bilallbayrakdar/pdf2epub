@@ -89,7 +89,7 @@ def _norm_pdf(text):
 
 def _norm_ocr(text):
     text = re.sub(r"</?(?:br|i|b|u|em|strong|sup|sub|del|s|mark|span|math)\s*/?>", "", text, flags=re.I)
-    return text.replace("â", "a").replace("î", "i").replace("Î", "İ")
+    return text.replace("â", "a").replace("î", "i")
 
 
 def _bad(word):
@@ -352,7 +352,7 @@ def _needs_surya(job, text, conf):
     ns_ocr = len(re.sub(r"\s+", "", clean))
     if not (0.65 * job.n_boxes <= ns_ocr <= 1.45 * job.n_boxes):
         return True
-    if _has_foreign_letters(clean) or any(_bad(w) for w in clean.split()):
+    if _has_foreign_letters(clean) or any(_bad(w) for w in clean.split()) or re.search(r"Î[BCDFGHIJKLMPRTUVYZÇĞŞ]", clean):
         return True
     return SequenceMatcher(None, job.norm.casefold(), clean.casefold()).ratio() < (0.48 if job.rare_font else 0.76)
 
@@ -421,17 +421,21 @@ def _valid_line_ocr(job, ocr_clean):
 
 
 def _replace_standalone_lines(md, line_map):
-    if not line_map:
-        return md, {}
     fold_map = {_ascii_fold(k): v for k, v in line_map.items() if _ascii_fold(k)}
     fold_case = {(_ascii_fold(k), v.isupper()): v for k, v in line_map.items() if _ascii_fold(k)}
+    bad_circ_re = re.compile(r"Î[BCDFGHIJKLMPRTUVYZÇĞŞ]")
 
     def _lookup(body: str) -> str | None:
         if body in line_map:
             return line_map[body]
-        if _has_foreign_letters(body) or "Î" in body:
+        has_bad_circ = bool(bad_circ_re.search(body))
+        if _has_foreign_letters(body) or has_bad_circ:
             af = _ascii_fold(body)
-            return fold_case.get((af, body.isupper())) or fold_map.get(af)
+            cand = fold_case.get((af, body.isupper())) or fold_map.get(af)
+            if cand:
+                return cand.replace("Î", "İ") if bad_circ_re.search(cand) else cand
+            if has_bad_circ and body.isupper():
+                return body.replace("Î", "İ")
         return None
 
     applied, out_lines = {}, []
@@ -451,12 +455,14 @@ def _replace_standalone_lines(md, line_map):
                 applied[body] = repl
                 line = f"{m_cell.group(1)}{repl}{m_cell.group(3)}"
         else:
-            body = line.strip()
-            if body and len(body) <= 80 and body.isupper():
-                repl = _lookup(body) or (body.replace("Î", "İ") if "Î" in body else None)
-                if repl and repl != body:
-                    applied[body] = repl
-                    line = repl
+            m_plain = re.match(r"^([ \t]*)(.+?)([ \t]*)$", line)
+            if m_plain:
+                lead_ws, body, trail_ws = m_plain.groups()
+                if len(body) <= 80 and body.isupper():
+                    repl = _lookup(body)
+                    if repl and repl != body:
+                        applied[body] = repl
+                        line = f"{lead_ws}{repl}{trail_ws}"
         out_lines.append(line)
     return "\n".join(out_lines) + ("\n" if md.endswith("\n") else ""), applied
 

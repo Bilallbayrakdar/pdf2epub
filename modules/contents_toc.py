@@ -653,17 +653,74 @@ def _synthesize_tocless_chapters(
 
 def link_contents(markdown: str, pdf_path: Path | str | None = None) -> tuple[str, list[TocEntry]]:
     """Link İçindekiler entries to body chapters via DP, or synthesize chapter anchors for TOC-less books."""
-    lines = markdown.splitlines()
+    fences: dict[str, str] = {}
+
+    def _mask_fence(m: re.Match) -> str:
+        key = f"\x00TOCFENCE{len(fences)}\x00"
+        fences[key] = m.group(0)
+        return key
+
+    def _restore(text: str) -> str:
+        for k, v in fences.items():
+            text = text.replace(k, v)
+        return text
+
+    masked_md = re.sub(r"(?m)^(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^\1[ \t]*$|\Z)", _mask_fence, markdown)
+    lines = masked_md.splitlines()
+    anchor_strip = re.compile(r"\{:\s*#[A-Za-z0-9_:-]+\s*\}")
     start = next(
         (
             i
             for i, line in enumerate(lines)
-            if (m := _HEADING.match(line)) and _slug(m.group(2)) == "icindekiler"
+            if (m := _HEADING.match(line)) and _slug(anchor_strip.sub("", m.group(2))) == "icindekiler"
         ),
         None,
     )
     if start is None:
-        return _synthesize_tocless_chapters(lines, markdown, pdf_path)
+        out_md, ents = _synthesize_tocless_chapters(lines, masked_md, pdf_path)
+        return _restore(out_md), ents
+
+    if "{:" in lines[start]:
+        link_re = re.compile(r"^\[((?:\\.|[^\]])+)\]\(#(ch-\d+)\)$")
+        parsed_rows: list[tuple[str, str, str]] = []
+        for j in range(start + 1, len(lines)):
+            st = lines[j].strip()
+            if (hm := _HEADING.match(lines[j])) and not _TOC_PAIR_LINE.match(hm.group(2).strip()):
+                break
+            if st.startswith("|") and not _TABLE_SEP.match(st):
+                cells = [c.strip() for c in st.strip("|").split("|")]
+                c0 = cells[0] if cells else ""
+                c1 = cells[1] if len(cells) > 1 else ""
+                if lm := link_re.match(c0):
+                    parsed_rows.append((lm.group(1).replace(r"\]", "]").replace("\\\\", "\\"), c1, lm.group(2)))
+                elif _clean_inline(c0):
+                    parsed_rows.append((_clean_inline(c0), c1, ""))
+            elif st.startswith("- ["):
+                if lm := re.match(r"^-\s+\[((?:\\.|[^\]])+)\]\(#(ch-\d+)\)(?:,\s*(.*))?$", st):
+                    parsed_rows.append((lm.group(1).replace(r"\]", "]").replace("\\\\", "\\"), (lm.group(3) or "").strip(), lm.group(2)))
+            elif st.startswith("**") and st.endswith("**"):
+                inner = st[2:-2].strip()
+                if lm := link_re.match(inner):
+                    parsed_rows.append((lm.group(1).replace(r"\]", "]").replace("\\\\", "\\"), "", lm.group(2)))
+                elif _clean_inline(inner):
+                    parsed_rows.append((_clean_inline(inner), "", ""))
+        if any(a for _, _, a in parsed_rows):
+            has_parts = any(
+                _slug(lbl) in _MAJOR_SECTIONS or (not pg and not _parse_roman_prefix(lbl)[0] and lbl.isupper())
+                for lbl, pg, _ in parsed_rows
+            )
+            seen_part = False
+            idem_entries: list[TocEntry] = []
+            for lbl, pg, anc in parsed_rows:
+                rom, _ = _parse_roman_prefix(lbl)
+                is_part = _slug(lbl) in _MAJOR_SECTIONS or (not pg and not rom and lbl.isupper())
+                if is_part:
+                    lvl = 1
+                    seen_part = True
+                else:
+                    lvl = 2 if (has_parts and seen_part) else 1
+                idem_entries.append(TocEntry(lbl, lvl, anc))
+            return markdown, idem_entries
 
     raw_items: list[_TocItem] = []
     toc_image_lines: list[int] = []
@@ -843,7 +900,7 @@ def link_contents(markdown: str, pdf_path: Path | str | None = None) -> tuple[st
                 lines[i] = re.sub(r"<br\s*/?>", " ", lines[i], flags=re.I)
 
     kept_lines = [ln for idx, ln in enumerate(lines) if idx not in lines_to_drop]
-    return "\n".join(kept_lines) + ("\n" if markdown.endswith("\n") else ""), entries
+    return _restore("\n".join(kept_lines) + ("\n" if markdown.endswith("\n") else "")), entries
 # @end MD-EPUB-TOC
 
 
