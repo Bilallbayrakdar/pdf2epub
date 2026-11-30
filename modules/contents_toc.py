@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections import Counter
 import re
 from difflib import SequenceMatcher
+from pathlib import Path
 from typing import NamedTuple
 
 _FUZZY = str.maketrans(
@@ -23,6 +25,15 @@ _PAGE_PAIR = re.compile(r"([^,]+?)\s*,\s*(\d{1,4})(?=\s|$)")
 _TOC_PAIR_LINE = re.compile(r"^(?:[^,\n]{2,80}?,\s*\d{1,4}\s*)+$")
 _TABLE_SEP = re.compile(r"^\|[\s|:-]+\|$")
 _BOLUM = re.compile(r"^([IVXLCDMivxlcdm1l\d.]*)\s*Bölüm\s*$", re.I)
+_BOOK_CHAP_RE = re.compile(
+    r"^(?:[IVXLCDM\d]+\.\s*(?:Kitap|Bölüm|Kısım|Sahne)|Kitap\s+[IVXLCDM\d]+|Bölüm\s+[IVXLCDM\d]+)\b",
+    re.I,
+)
+_IMPRINT_RE = re.compile(
+    r"(?:\bISBN\b|Sertifika\s+No|\b\d+\.\s*BASIM\b|©|yayın\s+hakları|Tel[.:]\s*\(|www\.)",
+    re.I,
+)
+_EXISTING_CH_RE = re.compile(r"\{:\s*#(ch-\d+)\s*\}")
 _ROMAN_VALS = [("M", 1000), ("CM", 900), ("D", 500), ("CD", 400), ("C", 100), ("XC", 90),
                ("L", 50), ("XL", 40), ("X", 10), ("IX", 9), ("V", 5), ("IV", 4), ("I", 1)]
 _VALID_ROMANS: dict[str, int] = {}
@@ -485,8 +496,157 @@ def _align_monotonic_dp(items: list[_TocItem], targets: list[_BodyTarget], min_s
 # @end MD-EPUB-TOC-DP
 
 
-def link_contents(markdown: str) -> tuple[str, list[TocEntry]]:
-    """Link İçindekiler entries to body chapters via DP and reconcile titles bidirectionally."""
+def _matches_running_key(sk: str, rkeys: set[str]) -> bool:
+    if not sk:
+        return False
+    for rk in rkeys:
+        if sk == rk or SequenceMatcher(None, sk, rk).ratio() >= 0.76:
+            return True
+        if len(sk) >= 7 and len(rk) >= 7 and sk[:3] == rk[:3] and sk[-3:] == rk[-3:]:
+            if SequenceMatcher(None, sk, rk).ratio() >= 0.68:
+                return True
+    return False
+
+
+def _cluster_running_keys(keys: list[str], pdf_path: Path | str | None = None) -> set[str]:
+    counts = Counter(k for k in keys if len(k) >= 4)
+    clusters: list[list[str]] = []
+    for k, _ in counts.most_common():
+        placed = False
+        for cl in clusters:
+            if _matches_running_key(k, {cl[0]}):
+                cl.append(k)
+                placed = True
+                break
+        if not placed:
+            clusters.append([k])
+    rkeys = {cl[0] for cl in clusters if sum(counts[x] for x in cl) >= 3}
+
+    if pdf_path and Path(pdf_path).is_file():
+        import pypdfium2 as pdfium
+
+        pdf = pdfium.PdfDocument(str(pdf_path))
+        try:
+            top_counts: Counter[str] = Counter()
+            for page in pdf:
+                tp = page.get_textpage()
+                for ln in tp.get_text_bounded().splitlines():
+                    s = ln.strip()
+                    if not s or re.fullmatch(r"[\d\sIVXLCDMivxlcdm.]{1,8}", s):
+                        continue
+                    tk = _key(_clean_inline(s))
+                    if len(tk) >= 4:
+                        top_counts[tk] += 1
+                    break
+            rkeys |= {tk for tk, c in top_counts.items() if c >= 3}
+        finally:
+            pdf.close()
+    return rkeys
+
+
+def _synthesize_tocless_chapters(
+    lines: list[str], markdown: str, pdf_path: Path | str | None = None
+) -> tuple[str, list[TocEntry]]:
+    existing: list[TocEntry] = []
+    for ln in lines:
+        if (hm := _HEADING.match(ln)) and (am := _EXISTING_CH_RE.search(hm.group(2))):
+            ct = _clean_inline(_EXISTING_CH_RE.sub("", hm.group(2)))
+            existing.append(TocEntry(ct, 1, am.group(1)))
+    if existing:
+        return markdown, existing
+
+    all_heads: list[tuple[int, int, str, str]] = []
+    for i, ln in enumerate(lines):
+        if m := _HEADING.match(ln):
+            ct = _clean_inline(m.group(2))
+            if len(_slug(ct)) >= 2:
+                all_heads.append((i, len(m.group(1)), ct, _key(ct)))
+
+    rkeys = _cluster_running_keys(
+        [k for _, _, ct, k in all_heads if not _BOOK_CHAP_RE.match(ct) and not re.match(r"^\d+\.", ct)],
+        pdf_path,
+    )
+    imprint_limit = min(len(lines), max(25, len(lines) // 4))
+    imprint_end = max((i for i in range(imprint_limit) if _IMPRINT_RE.search(lines[i])), default=-1)
+    if imprint_end >= 0:
+        pre_keys = {k for i, _, ct, k in all_heads if i < imprint_end and len(ct.split()) <= 4 and len(k) >= 4}
+        post_keys = {k for i, _, ct, k in all_heads if imprint_end < i <= imprint_end + 15 and len(ct.split()) <= 4}
+        rkeys |= (pre_keys & post_keys)
+
+    if imprint_end < 0:
+        body_start = 0
+    else:
+        body_start = next(
+            (
+                i
+                for i, lvl, ct, k in all_heads
+                if i > imprint_end and lvl == 1 and (_BOOK_CHAP_RE.match(ct) or not _matches_running_key(k, rkeys))
+            ),
+            -1,
+        )
+        if body_start < 0:
+            return markdown, []
+
+    first_book_chap = next((i for i, _, ct, _ in all_heads if i >= body_start and _BOOK_CHAP_RE.match(ct)), None)
+
+    def _precedes_book_chap(idx: int) -> bool:
+        for j in range(idx + 1, len(lines)):
+            s = lines[j].strip()
+            if not s or s.startswith("![") or re.fullmatch(r"[-*_\\\s]{3,}", s):
+                continue
+            return bool((hm := _HEADING.match(lines[j])) and _BOOK_CHAP_RE.match(_clean_inline(hm.group(2))))
+        return False
+
+    def _after_terminal_prose(idx: int) -> bool:
+        for j in range(idx - 1, body_start - 1, -1):
+            s = lines[j].strip()
+            if not s or s.startswith("![") or re.fullmatch(r"[-*_\\\s]{3,}", s):
+                continue
+            return bool(not _HEADING.match(lines[j]) and re.search(r"[.!?:…\"”'’)\]]\s*$", s))
+        return False
+
+    chapter_cands: list[tuple[int, str]] = []
+    demote_h2: dict[int, str] = {}
+    to_drop: set[int] = set()
+    kept_intro_sub = False
+
+    for i, lvl, ct, k in all_heads:
+        if i < body_start:
+            continue
+        if _BOOK_CHAP_RE.match(ct):
+            chapter_cands.append((i, ct))
+        elif _matches_running_key(k, rkeys):
+            if _precedes_book_chap(i):
+                to_drop.add(i)
+            elif first_book_chap is not None and i < first_book_chap and _after_terminal_prose(i) and not kept_intro_sub:
+                demote_h2[i] = ct
+                kept_intro_sub = True
+            else:
+                to_drop.add(i)
+        elif lvl == 1:
+            chapter_cands.append((i, ct))
+
+    if len(chapter_cands) < 2:
+        return markdown, []
+
+    out_lines = list(lines)
+    for idx, ct in demote_h2.items():
+        fn_h = "".join(re.findall(r"\[\^[^\]]+\]", out_lines[idx]))
+        out_lines[idx] = f"## {ct}{fn_h}"
+
+    entries: list[TocEntry] = []
+    for seq, (idx, ct) in enumerate(chapter_cands, 1):
+        anchor = f"ch-{seq:03d}"
+        fn_h = "".join(re.findall(r"\[\^[^\]]+\]", out_lines[idx]))
+        out_lines[idx] = f"# {ct}{fn_h} {{: #{anchor}}}"
+        entries.append(TocEntry(ct, 1, anchor))
+
+    kept = [ln for idx, ln in enumerate(out_lines) if idx not in to_drop]
+    return "\n".join(kept) + ("\n" if markdown.endswith("\n") else ""), entries
+
+
+def link_contents(markdown: str, pdf_path: Path | str | None = None) -> tuple[str, list[TocEntry]]:
+    """Link İçindekiler entries to body chapters via DP, or synthesize chapter anchors for TOC-less books."""
     lines = markdown.splitlines()
     start = next(
         (
@@ -497,7 +657,7 @@ def link_contents(markdown: str) -> tuple[str, list[TocEntry]]:
         None,
     )
     if start is None:
-        return markdown, []
+        return _synthesize_tocless_chapters(lines, markdown, pdf_path)
 
     raw_items: list[_TocItem] = []
     toc_image_lines: list[int] = []

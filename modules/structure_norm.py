@@ -27,6 +27,10 @@ _FUZZY_TR = str.maketrans(
 _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
 _ANCHOR_RE = re.compile(r"\{:\s*#(icindekiler|arka-kapak|ch-\d+)\s*\}")
 _BOLUM_RE = re.compile(r"^[IVXLCDM\d]+\.\s*Bölüm\b", re.I)
+_BOOK_CHAP_RE = re.compile(
+    r"^(?:[IVXLCDM\d]+\.\s*(?:Kitap|Bölüm|Kısım|Sahne)|Kitap\s+[IVXLCDM\d]+|Bölüm\s+[IVXLCDM\d]+)\b",
+    re.I,
+)
 _SUP_FN_LINE = re.compile(
     r"^\s*<sup>\s*(\d{1,2}|[*†‡§•.\s]+|[ıIl])\s*</sup>\s*\.?\s*(?=[A-ZÇĞİÖŞÜ\"“'‘(\[]|\S+\s)"
 )
@@ -686,6 +690,42 @@ def _is_all_upper(text: str) -> bool:
     return len(letters) >= 3 and all(c.isupper() for c in letters)
 
 
+def _matches_running_cluster(sk: str, rkeys: set[str]) -> bool:
+    if not sk:
+        return False
+    for rk in rkeys:
+        if sk == rk or SequenceMatcher(None, sk, rk, autojunk=False).ratio() >= 0.76:
+            return True
+        if len(sk) >= 7 and len(rk) >= 7 and sk[:3] == rk[:3] and sk[-3:] == rk[-3:]:
+            if SequenceMatcher(None, sk, rk, autojunk=False).ratio() >= 0.68:
+                return True
+    return False
+
+
+def _collect_running_clusters(lines: list[str]) -> set[str]:
+    raw_keys: list[str] = []
+    for ln in lines:
+        if (hm := _HEADING.match(ln)) and not _ANCHOR_RE.search(hm.group(2)):
+            plain = re.sub(r"[*_`]+", "", hm.group(2)).strip()
+            if _BOOK_CHAP_RE.match(plain) or re.match(r"^\d+\.", plain):
+                continue
+            fk = _fuzzy_key(plain)
+            if len(fk) >= 4:
+                raw_keys.append(fk)
+    counts = Counter(raw_keys)
+    clusters: list[list[str]] = []
+    for fk, _ in counts.most_common():
+        placed = False
+        for cl in clusters:
+            if _matches_running_cluster(fk, {cl[0]}):
+                cl.append(fk)
+                placed = True
+                break
+        if not placed:
+            clusters.append([fk])
+    return {cl[0] for cl in clusters if sum(counts[x] for x in cl) >= 3}
+
+
 def normalize_heading_hierarchy(markdown_text: str, doc_hint: str = "") -> str:
     """Normalize chapter headings to h1, subsection headings to h2/h3, strip running headers, and isolate back-cover blurbs."""
     fences: dict[str, str] = {}
@@ -699,6 +739,7 @@ def normalize_heading_hierarchy(markdown_text: str, doc_hint: str = "") -> str:
     lines = masked.splitlines()
     has_anchors = any(_ANCHOR_RE.search(ln) for ln in lines)
     first_anchor = next((i for i, ln in enumerate(lines) if _ANCHOR_RE.search(ln)), 0)
+    running_keys = _collect_running_clusters(lines)
 
     book_keys = {
         _fuzzy_key(hm.group(2))
@@ -758,6 +799,8 @@ def normalize_heading_hierarchy(markdown_text: str, doc_hint: str = "") -> str:
     for pos, cs in enumerate(chap_starts):
         ce = chap_starts[pos + 1] if pos + 1 < len(chap_starts) else len(lines)
         chap_hm = _HEADING.match(lines[cs])
+        chap_clean = _ANCHOR_RE.sub("", chap_hm.group(2)).strip() if chap_hm else ""
+        is_book_chap = bool(_BOOK_CHAP_RE.match(chap_clean))
         chap_title_line = lines[cs + 1] if (cs + 1 < ce and (cs + 1) in paired_subs) else lines[cs]
         title_hm = _HEADING.match(chap_title_line)
         chap_key = _fuzzy_key(title_hm.group(2)) if title_hm else (_fuzzy_key(chap_hm.group(2)) if chap_hm else "")
@@ -770,7 +813,20 @@ def normalize_heading_hierarchy(markdown_text: str, doc_hint: str = "") -> str:
             if not hm or _ANCHOR_RE.search(hm.group(2)):
                 continue
             sk = _fuzzy_key(hm.group(2))
+            prev_ln = next(
+                (lines[p].strip() for p in range(k - 1, cs, -1) if lines[p].strip() and not lines[p].strip().startswith("![")),
+                "",
+            )
+            after_nonterm = bool(prev_ln and not _HEADING.match(prev_ln) and not _has_terminal_punct(prev_ln))
             if len(chap_key) >= 10 and len(sk) >= 10 and SequenceMatcher(None, sk, chap_key, autojunk=False).ratio() >= 0.85:
+                to_drop.add(k)
+                continue
+            if _matches_running_cluster(sk, running_keys) and (is_book_chap or len(hm.group(1)) != 2 or after_nonterm):
+                to_drop.add(k)
+                continue
+            if (is_book_chap or after_nonterm) and any(
+                len(bk) >= 5 and SequenceMatcher(None, sk, bk, autojunk=False).ratio() >= 0.78 for bk in book_keys
+            ):
                 to_drop.add(k)
                 continue
             sub_idxs.append(k)
