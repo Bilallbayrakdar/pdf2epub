@@ -1,8 +1,6 @@
 """General PDF/Markdown footnote extraction, page-break prose rejoining, heading normalization, and EPUB 3 footnotes."""
 from __future__ import annotations
 
-import ctypes
-import gc
 import re
 import unicodedata
 from collections import Counter, defaultdict
@@ -11,19 +9,12 @@ from pathlib import Path
 from typing import NamedTuple
 from xml.sax.saxutils import escape as xml_escape
 
-import pypdfium2 as pdfium
-import pypdfium2.raw as pdfium_c
 from lxml import etree, html as lxml_html
+
+from modules.pdf_layout import extract_book_layout, fuzzy_layout_key
 
 _FENCE_MASK = re.compile(r"(?m)^(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^\1[ \t]*$|\Z)")
 _NORM_ALNUM = re.compile(r"[^a-z0-9çğıöşü]+")
-_FUZZY_TR = str.maketrans(
-    {
-        "ı": "i", "İ": "i", "I": "i", "l": "i", "1": "i", "0": "o",
-        "ş": "s", "Ş": "s", "ğ": "g", "Ğ": "g", "ü": "u", "Ü": "u",
-        "ö": "o", "Ö": "o", "ç": "c", "Ç": "c", "â": "a", "î": "i", "û": "u",
-    }
-)
 _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
 _ANCHOR_RE = re.compile(r"\{:\s*#(icindekiler|arka-kapak|ch-\d+)\s*\}")
 _BOLUM_RE = re.compile(r"^[IVXLCDM\d]+\.\s*Bölüm\b", re.I)
@@ -76,10 +67,7 @@ def _norm_fn_align(text: str) -> str:
 
 
 def _fuzzy_key(text: str) -> str:
-    s = _ANCHOR_RE.sub(" ", text)
-    s = re.sub(r"<[^>]+>|\[\^[^\]]+\]|[*_`·\\↓]+", " ", s)
-    s = s.replace("İ", "i").replace("I", "ı").lower()
-    return re.sub(r"[^a-z]", "", s.translate(_FUZZY_TR))
+    return fuzzy_layout_key(text)
 
 
 def resolve_pdf_path(work_dir: Path, md_filename: str = "") -> Path | None:
@@ -173,108 +161,15 @@ def unwrap_verse_counter_tables(markdown_text: str) -> str:
     return _PIPE_TABLE_BLOCK.sub(_repl, markdown_text)
 
 
-def _clean_pdf_lines(raw: str) -> list[str]:
-    lns = [ln.strip() for ln in raw.replace("\x02", "-").replace("\u00ad", "-").splitlines() if ln.strip()]
-    while lns and re.fullmatch(r"[\d\sIVXLCDMivxlcdmxlı1.]{1,10}", lns[-1]):
-        lns.pop()
-    while lns and re.fullmatch(r"[\d\sIVXLCDMivxlcdmxlı1.]{1,10}", lns[0]):
-        lns.pop(0)
-    return lns
-
-
 # @start PDF-MD-FOOT-SCAN
-def _scan_pdf_open(pdf: pdfium.PdfDocument) -> list[_PdfPageInfo]:
-    raw_pages: list[tuple[int, float, float, str, str, str]] = []
-    for pno in range(len(pdf)):
-        page = None
-        tp = None
-        obj = None
-        try:
-            page = pdf[pno]
-            w, h = page.get_size()
-            n_obj = pdfium_c.FPDFPage_CountObjects(page)
-            raw_rules: list[tuple[float, float, float, float]] = []
-            img_strips: list[tuple[float, float, float, float, float]] = []
-            for oi in range(n_obj):
-                obj = pdfium_c.FPDFPage_GetObject(page, oi)
-                t = pdfium_c.FPDFPageObj_GetType(obj)
-                if t in (2, 3):
-                    left, bottom, right, top = ctypes.c_float(), ctypes.c_float(), ctypes.c_float(), ctypes.c_float()
-                    if pdfium_c.FPDFPageObj_GetBounds(
-                        obj, ctypes.byref(left), ctypes.byref(bottom), ctypes.byref(right), ctypes.byref(top)
-                    ):
-                        bw, bh = right.value - left.value, top.value - bottom.value
-                        if bw > 35 and bh < 6 and h * 0.06 < bottom.value < h * 0.72:
-                            raw_rules.append((left.value, bottom.value, right.value, top.value))
-                        elif t == 3 and bw > w * 0.75 and 6 <= bh < 45 and h * 0.025 < bottom.value < h * 0.28:
-                            img_strips.append((left.value, bottom.value, right.value, top.value, bw))
-                obj = None
-
-            raw_rules.sort(key=lambda x: x[3])
-            merged: list[tuple[float, float, float, float, float]] = []
-            for l_v, b_v, r_v, t_v in raw_rules:
-                if merged and abs(t_v - merged[-1][3]) < 4.0:
-                    pl, pb, pr, pt, _ = merged[-1]
-                    nl, nr = min(pl, l_v), max(pr, r_v)
-                    merged[-1] = (nl, min(pb, b_v), nr, max(pt, t_v), nr - nl)
-                else:
-                    merged.append((l_v, b_v, r_v, t_v, r_v - l_v))
-
-            rule = None
-            if len(merged) == 1:
-                rule = merged[0]
-            elif len(merged) == 2 and merged[0][3] < h * 0.50 and merged[1][3] > h * 0.60:
-                rule = merged[0]
-            elif not merged and len(img_strips) == 1:
-                rule = img_strips[0]
-
-            tp = page.get_textpage()
-            f_cut = h * 0.045
-            if rule is not None:
-                ry, rw = rule[3], rule[4]
-                body_lns = _clean_pdf_lines(tp.get_text_bounded(0, ry, w, h * 0.96))
-                fn_lns = _clean_pdf_lines(tp.get_text_bounded(0, f_cut, w, ry))
-            else:
-                rw = 0.0
-                body_lns = _clean_pdf_lines(tp.get_text_bounded(0, f_cut, w, h * 0.96))
-                fn_lns = []
-            raw_pages.append(
-                (
-                    pno + 1,
-                    rw,
-                    w,
-                    body_lns[0] if body_lns else "",
-                    body_lns[-1] if body_lns else "",
-                    " ".join(fn_lns),
-                )
-            )
-        finally:
-            obj = None
-            tp = None
-            page = None
-
-    has_narrow = any(0 < rw <= w * 0.55 for _, rw, w, _, _, fn_t in raw_pages if fn_t)
-    return [
-        _PdfPageInfo(pno, has_narrow and rw > w * 0.55, b_first, b_last, fn_t)
-        for pno, rw, w, b_first, b_last, fn_t in raw_pages
-    ]
-
-
-_PDF_LAYOUT_CACHE: dict[str, list[_PdfPageInfo]] = {}
-
-
 def _scan_pdf_layout(pdf_path: Path) -> list[_PdfPageInfo]:
-    key = str(pdf_path.resolve())
-    if key in _PDF_LAYOUT_CACHE:
-        return _PDF_LAYOUT_CACHE[key]
-    pdf = pdfium.PdfDocument(key)
-    try:
-        res = _scan_pdf_open(pdf)
-    finally:
-        gc.collect()
-        pdf.close()
-    _PDF_LAYOUT_CACHE[key] = res
-    return res
+    profile = extract_book_layout(pdf_path)
+    if profile is None:
+        return []
+    return [
+        _PdfPageInfo(z.page_index + 1, z.is_continuation, z.body_first, z.body_last, z.fn_text)
+        for z in profile.footnote_zones
+    ]
 # @end PDF-MD-FOOT-SCAN
 
 
@@ -1003,7 +898,9 @@ def _collect_running_clusters(lines: list[str]) -> set[str]:
     return {cl[0] for cl in clusters if sum(counts[x] for x in cl) >= 3}
 
 
-def normalize_heading_hierarchy(markdown_text: str, doc_hint: str = "") -> str:
+def normalize_heading_hierarchy(
+    markdown_text: str, doc_hint: str = "", pdf_path: Path | str | None = None
+) -> str:
     """Normalize chapter headings to h1, subsection headings to h2/h3, strip running headers, and isolate back-cover blurbs."""
     fences: dict[str, str] = {}
 
@@ -1016,13 +913,18 @@ def normalize_heading_hierarchy(markdown_text: str, doc_hint: str = "") -> str:
     lines = masked.splitlines()
     has_anchors = any(_ANCHOR_RE.search(ln) for ln in lines)
     first_anchor = next((i for i, ln in enumerate(lines) if _ANCHOR_RE.search(ln)), 0)
+    layout = extract_book_layout(pdf_path)
     running_keys = _collect_running_clusters(lines)
+    if layout is not None:
+        running_keys |= set(layout.running_header_keys)
 
     book_keys = {
         _fuzzy_key(hm.group(2))
         for ln in lines[:first_anchor]
         if (hm := _HEADING.match(ln)) and len(_fuzzy_key(hm.group(2))) >= 4
     }
+    if layout is not None:
+        book_keys |= {pk for pk in layout.part_divider_keys if len(pk) >= 4}
     if doc_hint:
         for tok in re.split(r"[\s_\-]+", Path(doc_hint).stem):
             if len(_fuzzy_key(tok)) >= 4:
@@ -1089,6 +991,8 @@ def normalize_heading_hierarchy(markdown_text: str, doc_hint: str = "") -> str:
             hm = _HEADING.match(lines[k])
             if not hm or _ANCHOR_RE.search(hm.group(2)):
                 continue
+            sub_plain = re.sub(r"[*_`]+", "", hm.group(2)).strip()
+            sub_is_book_chap = bool(_BOOK_CHAP_RE.match(sub_plain))
             sk = _fuzzy_key(hm.group(2))
             prev_ln = next(
                 (lines[p].strip() for p in range(k - 1, cs, -1) if lines[p].strip() and not lines[p].strip().startswith("![")),
@@ -1100,7 +1004,11 @@ def normalize_heading_hierarchy(markdown_text: str, doc_hint: str = "") -> str:
             ):
                 to_drop.add(k)
                 continue
-            if _matches_running_cluster(sk, running_keys) and (is_book_chap or len(hm.group(1)) != 2 or after_nonterm):
+            if _matches_running_cluster(sk, running_keys) and (
+                (is_book_chap or chap_key in book_keys or after_nonterm)
+                if sub_is_book_chap
+                else (is_book_chap or len(hm.group(1)) != 2 or after_nonterm)
+            ):
                 to_drop.add(k)
                 continue
             if (is_book_chap or after_nonterm) and any(
