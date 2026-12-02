@@ -109,8 +109,10 @@ def convert_pdf(
 
         from modules.glyph_repair import repair_markdown
         from modules.md_sanitize import sanitize_marker_markdown
+        from modules.pdf_layout import extract_book_layout
         from modules.structure_norm import normalize_footnotes_and_breaks
 
+        extract_book_layout(input_path)
         full_text, repair = repair_markdown(input_path, rendered.markdown)
         # @start PDF-MD-CLEAN
         full_text = sanitize_marker_markdown(full_text)

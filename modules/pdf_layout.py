@@ -186,6 +186,8 @@ def _extract_visual_segments(tp: pdfium.PdfTextPage, full_text: str) -> list[tup
 
             for x0, y0, x1, y1, a, b in merged_subs:
                 txt = full_text[a:b].replace("\ufffe", "-").replace("\x02", "-").replace("\u00ad", "-").strip()
+                if txt and b < raw_end and full_text[b] in ("\ufffe", "\x02") and not txt.endswith("-"):
+                    txt += "-"
                 if txt:
                     segs.append((x0, y0, x1, y1, txt, a, b))
         pos = line_end + 1
