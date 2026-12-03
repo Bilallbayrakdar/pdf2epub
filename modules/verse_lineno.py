@@ -17,7 +17,7 @@ _SECTION_SPLIT = re.compile(
 _ANCHOR_CHECK = re.compile(r"\{:\s*#(?:icindekiler|arka-kapak|ch-\d+)\s*\}")
 _ANCHOR_SPLIT = re.compile(
     r"(?m)^(?=#{1,6}\s+[^\n]*\{:\s*#(?:icindekiler|arka-kapak|ch-\d+)\s*\}"
-    r"|#\s+(?:[IVXLCDM\d]+\.\s*(?:Bölüm|Kitap|Kısım|Sahne)|(?:Kitap|Bölüm)\s+[IVXLCDM\d]+)\s*$)",
+    r"|#{1,2}\s+(?:[IVXLCDM\d]+\.\s*(?:Bölüm|Kitap|Kısım|Sahne)|(?:Kitap|Bölüm)\s+[IVXLCDM\d]+)(?:@@VFNREF[A-Z]+@@|[ \t])*$)",
     re.I,
 )
 _FENCE_MASK = re.compile(r"(?m)^(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^\1[ \t]*$|\Z)")
@@ -32,7 +32,6 @@ _FN_DEF_RE = re.compile(r"(?m)^\[\^[^\]]+\]:.*(?:\n+(?:[ \t]{2,}|\t).*)*")
 _FN_REF_RE = re.compile(r"\[\^[^\]]+\]")
 _CLUSTER_CAND_RE = re.compile(r"(?<!\w)[0-9ıIlOoSsZz]{1,4}(?:(?:[ \t]+|\n)[0-9ıIlOoSsZz]{1,4}){2,}(?!\w)")
 _OCR_DIG_MAP = str.maketrans({"ı": "1", "I": "1", "l": "1", "o": "0", "O": "0", "s": "5", "S": "5", "z": "2", "Z": "2"})
-_PDF_RIGHT_CACHE: dict[str, list[list[tuple[int, str]]]] = {}
 
 _DIGIT_OCR = {
     "0": "[0Oo]",

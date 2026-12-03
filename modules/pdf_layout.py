@@ -6,6 +6,7 @@ import gc
 import re
 from collections import Counter
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 from statistics import median
 
@@ -39,7 +40,7 @@ _STRICT_IMPRINT_KEYS = (
     "matbaasi",
     "copyright",
 )
-_TITLE_IMPRINT_KEYS = ("kulturyayinlari", "yayinevi", "hasanaliyucelklasiklerdizisi")
+_TITLE_IMPRINT_KEYS = ("yayinlari", "yayinevi", "dizisi", "kitabevi")
 _TOC_LINE_RE = re.compile(
     r"(?:\.{2,}\s*\d{1,4}\s*$|\b(?:[IVXLCDM\d]+\.\s*Bölü\w*|Bölüm|Kitap)\b.*\b\d{1,4}\s*$|\S\s+\d{1,4}\s*$)",
     re.I,
@@ -149,10 +150,10 @@ def _extract_visual_segments(tp: pdfium.PdfTextPage, full_text: str) -> list[tup
         if raw_end > pos:
             chunk = full_text[pos:raw_end]
             sub_spans: list[tuple[int, int]] = []
-            if "\ufffe" in chunk or "\x02" in chunk:
+            if "\ufffe" in chunk or "\x02" in chunk or "\u00ad" in chunk:
                 s0 = pos
                 for ci in range(pos, raw_end):
-                    if full_text[ci] in ("\ufffe", "\x02"):
+                    if full_text[ci] in ("\ufffe", "\x02", "\u00ad"):
                         if ci > s0:
                             sub_spans.append((s0, ci))
                         s0 = ci + 1
@@ -173,6 +174,21 @@ def _extract_visual_segments(tp: pdfium.PdfTextPage, full_text: str) -> list[tup
                     continue
                 bx0 = tp.get_charbox(i0, loose=True)
                 bx1 = tp.get_charbox(i1, loose=True) if i1 > i0 else bx0
+                if i1 > i0 and abs(0.5 * (bx0[1] + bx0[3]) - 0.5 * (bx1[1] + bx1[3])) > 6.0:
+                    cur_s = i0
+                    cur_bx = bx0
+                    for ck in range(i0 + 1, i1 + 1):
+                        if full_text[ck].isspace():
+                            continue
+                        cb = tp.get_charbox(ck, loose=True)
+                        if abs(0.5 * (cb[1] + cb[3]) - 0.5 * (cur_bx[1] + cur_bx[3])) > 6.0:
+                            merged_subs.append((cur_bx[0], cur_bx[1], cur_bx[2], cur_bx[3], cur_s, ck))
+                            cur_s = ck
+                            cur_bx = cb
+                        else:
+                            cur_bx = (min(cur_bx[0], cb[0]), min(cur_bx[1], cb[1]), max(cur_bx[2], cb[2]), max(cur_bx[3], cb[3]))
+                    merged_subs.append((cur_bx[0], cur_bx[1], cur_bx[2], cur_bx[3], cur_s, b))
+                    continue
                 x0 = min(bx0[0], bx1[0])
                 y0 = min(bx0[1], bx1[1])
                 x1 = max(bx0[2], bx1[2])
@@ -186,7 +202,7 @@ def _extract_visual_segments(tp: pdfium.PdfTextPage, full_text: str) -> list[tup
 
             for x0, y0, x1, y1, a, b in merged_subs:
                 txt = full_text[a:b].replace("\ufffe", "-").replace("\x02", "-").replace("\u00ad", "-").strip()
-                if txt and b < raw_end and full_text[b] in ("\ufffe", "\x02") and not txt.endswith("-"):
+                if txt and b < raw_end and full_text[b] in ("\ufffe", "\x02", "\u00ad") and not txt.endswith("-"):
                     txt += "-"
                 if txt:
                     segs.append((x0, y0, x1, y1, txt, a, b))
@@ -408,7 +424,19 @@ def extract_book_layout(pdf_path: Path | str | None) -> BookLayoutProfile | None
                     page_top_key[pi] = fk
                     if pi > imprint_end and pi not in toc_set:
                         top_key_counts[fk] += 1
-        running_header_keys = frozenset(fk for fk, cnt in top_key_counts.items() if cnt >= 3)
+        top_clusters: list[list[str]] = []
+        for fk, _ in top_key_counts.most_common():
+            placed = False
+            for cl in top_clusters:
+                if fk == cl[0] or SequenceMatcher(None, fk, cl[0]).ratio() >= 0.76:
+                    cl.append(fk)
+                    placed = True
+                    break
+            if not placed:
+                top_clusters.append([fk])
+        running_header_keys = frozenset(
+            fk for cl in top_clusters if sum(top_key_counts[x] for x in cl) >= 3 for fk in cl
+        )
 
         # 4. Part dividers (standalone half-title pages, excluding figure/map pages)
         part_pages: list[int] = []

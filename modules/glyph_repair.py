@@ -206,15 +206,24 @@ def _accept(src, dst):
     return None
 
 
+def _tr_cap_first(src: str, dst: str) -> str:
+    if not dst:
+        return dst
+    if src[:1] == "İ" and dst[:1] in ("i", "I"):
+        return "İ" + dst[1:]
+    if src[:1].isupper() and dst[:1].islower() and not dst.isupper():
+        up = "İ" if dst[:1] == "i" and src[:1] == "İ" else dst[:1].upper()
+        return up + dst[1:]
+    return dst
+
+
 def _tidy(src, dst):
     src, dst = _core(src), dst.replace("’", "'").replace("´", "'").strip()
     while dst and dst[-1] in _EDGE:
         dst = dst[:-1]
     while dst and dst[0] in _EDGE:
         dst = dst[1:]
-    if src[:1].isupper() and dst[:1].islower():
-        dst = dst[:1].upper() + dst[1:]
-    return dst
+    return _tr_cap_first(src, dst)
 
 
 def _split_punct_sup(tok: str, sup_tokens: set[str] | frozenset[str]) -> tuple[str, str, str]:
@@ -289,9 +298,7 @@ def _reconcile_word_pair(p_tok: str, o_tok: str, sup_set: set[str] | frozenset[s
             return p_tok
         ratio = SequenceMatcher(None, pf, of).ratio()
         if _is_subseq(pf, of) or ratio >= 0.62 or ("\ufffd" in p_core_norm and ratio >= 0.45):
-            fixed = o_core
-            if p_core_norm[:1].isupper() and fixed[:1].islower() and not fixed.isupper():
-                fixed = fixed[:1].upper() + fixed[1:]
+            fixed = _tr_cap_first(p_core_norm, o_core)
             trail = p_trail if p_trail else (o_trail if o_trail in (".", "?", "!", ",", ":", ";") else "")
             return f"{p_lead}{fixed}{trail}"
         return p_tok
@@ -299,9 +306,7 @@ def _reconcile_word_pair(p_tok: str, o_tok: str, sup_set: set[str] | frozenset[s
     # len(of) == len(pf) and pf != of
     ratio = SequenceMatcher(None, pf, of).ratio()
     if ratio >= 0.65 and (_bad(p_core_norm) or _phon_suspect(p_core_norm)) and not _phon_suspect(o_core):
-        fixed = o_core
-        if p_core_norm[:1].isupper() and fixed[:1].islower():
-            fixed = fixed[:1].upper() + fixed[1:]
+        fixed = _tr_cap_first(p_core_norm, o_core)
         return f"{p_lead}{fixed}{p_trail}"
     return p_tok
 
@@ -1192,11 +1197,7 @@ def _repair_clearscan_markdown(pdf_path: str | Path, markdown: str) -> tuple[str
                     visual_lines.append((pi, stxt, sup_toks, is_disp))
 
                     if is_disp or "\ufffd" in stxt:
-                        # Trim leader dots on TOC lines so OCR focuses on the entry title
-                        crop_x1 = x1
-                        if pi in toc_set and re.search(r"[_.\-·]{4,}", stxt):
-                            pass
-                        crops.append(_ClearScanCrop(pi, line_idx, 0, len(stxt.split()), stxt, (x0, y0, crop_x1, y1), True))
+                        crops.append(_ClearScanCrop(pi, line_idx, 0, len(stxt.split()), stxt, (x0, y0, x1, y1), True))
                         continue
 
                     raw_sub = full_txt[a_ci:b_ci].replace("\ufffe", "-").replace("\x02", "-").replace("\u00ad", "-")
@@ -1282,10 +1283,13 @@ def _repair_clearscan_markdown(pdf_path: str | Path, markdown: str) -> tuple[str
                 batch_cis: list[int] = []
                 batch_imgs: list[Image.Image] = []
                 for pi in p_chunk:
-                    pg = pdf[pi]
                     w, h = page_dims[pi]
-                    arr = pg.render(scale=scale).to_numpy()[:, :, ::-1]
                     pg = None
+                    try:
+                        pg = pdf[pi]
+                        arr = pg.render(scale=scale).to_numpy()[:, :, ::-1]
+                    finally:
+                        pg = None
                     hp, wp = arr.shape[:2]
                     for ci_idx in miss_by_page[pi]:
                         bx0, by0, bx1, by1 = crops[ci_idx].bbox
@@ -1312,7 +1316,12 @@ def _repair_clearscan_markdown(pdf_path: str | Path, markdown: str) -> tuple[str
                                 max(0.0, w_p - (bx1 + 3.0)),
                                 max(0.0, h_p - (by1 + 2.5)),
                             )
-                            hi_im = pdf[cr.page_idx].render(scale=4.5, crop=sc_box).to_pil().convert("RGB")
+                            spg = None
+                            try:
+                                spg = pdf[cr.page_idx]
+                                hi_im = spg.render(scale=4.5, crop=sc_box).to_pil().convert("RGB")
+                            finally:
+                                spg = None
                             surya_queue.append((ci_idx, hi_im))
                         else:
                             cache[crop_keys[ci_idx]] = txt
@@ -1388,7 +1397,6 @@ def _is_protected_md_token(tok: str) -> bool:
         or tok.startswith(("!", "[", "(", "<", "{", "#", "|", "`", "http"))
         or "](" in tok
         or "{:" in tok
-        or "[^" in tok
     )
 
 

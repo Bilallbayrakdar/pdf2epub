@@ -476,8 +476,35 @@ def _collect_body_targets(
                 continue
             raw_headings.append((n, lvl, txt))
 
-    rkeys = set(layout.running_header_keys) if layout is not None else set()
-    has_h1_bolum = any(lvl == 1 and _BOLUM.match(_clean_inline(txt)) for _, lvl, txt in raw_headings)
+    if layout is not None:
+        rkeys = set(layout.running_header_keys)
+    else:
+        rkeys = _cluster_running_keys(
+            [
+                fuzzy_layout_key(_clean_inline(txt))
+                for _, _, txt in raw_headings
+                if not _BOOK_CHAP_RE.match(_clean_inline(txt)) and not re.match(r"^\d+\.", _clean_inline(txt))
+            ]
+        )
+    opening_keys = {op.fuzzy_key for op in layout.chapter_openings} if layout is not None else set()
+    main_dividers = (
+        set(layout.part_divider_keys) - {"onsoz", "onsuz", "giris", "sunus", "takdim", "ekler", "dizin", "notlar", "kaynakca"}
+        if layout is not None
+        else set()
+    )
+    work_div_line = next(
+        (n for n, lvl, txt in raw_headings if lvl <= 2 and fuzzy_layout_key(_clean_inline(txt)) in main_dividers),
+        -1,
+    )
+    post_div_bolums = (
+        sum(1 for n, lvl, txt in raw_headings if n > work_div_line and lvl <= 2 and _BOLUM.match(_clean_inline(txt)))
+        if work_div_line >= 0
+        else 0
+    )
+    has_h1_bolum = any(
+        lvl == 1 and _BOLUM.match(_clean_inline(txt)) and (work_div_line < 0 or post_div_bolums < 3 or n > work_div_line)
+        for n, lvl, txt in raw_headings
+    )
 
     targets: list[_BodyTarget] = []
     seen_major_slugs: set[str] = set()
@@ -494,21 +521,23 @@ def _collect_body_targets(
             idx += 1
             continue
         bm = _BOLUM.match(clean_txt)
-        if bm and idx + 1 < len(raw_headings):
-            n2, lvl2, txt2 = raw_headings[idx + 1]
-            between = [lines[k].strip() for k in range(n + 1, n2) if lines[k].strip()]
-            if not between and not _BOLUM.match(_clean_inline(txt2)) and lvl2 <= 3:
-                rnum = _parse_bolum_roman(bm.group(1))
-                if rnum is not None:
-                    seen_romans.add(rnum)
-                targets.append(_BodyTarget(n, n2, 1, rnum, _clean_inline(txt2)))
-                idx += 2
-                continue
         if bm:
             rnum = _parse_bolum_roman(bm.group(1))
-            if (has_h1_bolum and lvl >= 2) or (lvl >= 3 and rnum in seen_romans):
+            if work_div_line >= 0 and post_div_bolums >= 3 and n < work_div_line:
                 idx += 1
                 continue
+            if (has_h1_bolum and lvl >= 2) or (lvl >= 3 and (rnum in seen_romans or (opening_keys and fk not in opening_keys))):
+                idx += 1
+                continue
+            if idx + 1 < len(raw_headings):
+                n2, lvl2, txt2 = raw_headings[idx + 1]
+                between = [lines[k].strip() for k in range(n + 1, n2) if lines[k].strip()]
+                if not between and not _BOLUM.match(_clean_inline(txt2)) and lvl2 <= 3:
+                    if rnum is not None:
+                        seen_romans.add(rnum)
+                    targets.append(_BodyTarget(n, n2, 1, rnum, _clean_inline(txt2)))
+                    idx += 2
+                    continue
             unit = "Kitap" if "kitap" in clean_txt.lower() else "Bölüm"
             canon_b = f"{_int_to_roman(rnum)}. {unit}" if rnum else clean_txt
             if rnum is not None:
@@ -688,11 +717,18 @@ def _synthesize_tocless_chapters(
     demote_h2: dict[int, str] = {}
     to_drop: set[int] = set()
     kept_intro_sub = False
+    seen_tocless_keys: set[str] = set()
 
     for i, lvl, ct, k in all_heads:
         if i < body_start:
             continue
         if _BOOK_CHAP_RE.match(ct):
+            if _SUMMARY_BOLUM_RE.match(ct):
+                continue
+            if lvl >= 3 or (lvl >= 2 and k in seen_tocless_keys):
+                to_drop.add(i)
+                continue
+            seen_tocless_keys.add(k)
             chapter_cands.append((i, ct))
         elif _matches_running_key(k, rkeys):
             if _precedes_book_chap(i):
@@ -772,6 +808,11 @@ def link_contents(markdown: str, pdf_path: Path | str | None = None) -> tuple[st
             elif st.startswith("- ["):
                 if lm := re.match(r"^-\s+\[((?:\\.|[^\]])+)\]\(#(ch-\d+)\)(?:,\s*(.*))?$", st):
                     parsed_rows.append((lm.group(1).replace(r"\]", "]").replace("\\\\", "\\"), (lm.group(3) or "").strip(), lm.group(2)))
+            elif st.startswith("- "):
+                raw_li = st[2:].strip()
+                ct_li, pg_li, _ = _detach_toc_page(raw_li, "")
+                if ct_li:
+                    parsed_rows.append((ct_li, pg_li, ""))
             elif st.startswith("**") and st.endswith("**"):
                 inner = st[2:-2].strip()
                 if lm := link_re.match(inner):
