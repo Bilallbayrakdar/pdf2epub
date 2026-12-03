@@ -40,7 +40,7 @@ _STEM_CIRC_I_RE = re.compile(r"Î(?=[BCDFGHIJKLMNPRSŞTVYZÇĞ])")
 
 _BAD = re.compile(
     r"[\ufffd\ue000-\uf8ff]"
-    r"|[A-Za-zÇĞİÖŞÜçğıöşü][:;?<>_\\*]|[:;?<>_\\*][A-Za-zÇĞİÖŞÜçğıöşü]"
+    r"|[A-Za-zÇĞİÖŞÜçğıöşü][:;?<>_\\*/]|(?:[:;?<>_\\*]|//|1/)[A-Za-zÇĞİÖŞÜçğıöşü]"
     r"|\d[:;?<>]\d"
     r"|[A-Za-zÇĞİÖŞÜçğıöşü]\d[A-Za-zÇĞİÖŞÜçğıöşü]|\d[A-Za-zÇĞİÖŞÜçğıöşü]{2,}"
     r"|[a-zçğıöşü][.,][a-zçğıöşü]"
@@ -118,7 +118,7 @@ def _phon_suspect(word: str) -> bool:
         return True
     if re.search(r"[aeıioöuü]{2}", low):
         return True
-    if re.search(r"(?:my|ly|ty|ny|sy|zy|rr|nn|mm|şş|çç|ğğ)", low):
+    if re.search(r"(?:my|ly|ty|ny|sy|zy|rr|nn|mm|şş|çç|ğğ|[bcçdfgğhjklmnprsştvyz]ll)", low):
         return True
     if len(low) >= 6 and low.endswith(("lan", "len")):
         return True
@@ -315,14 +315,29 @@ def reconcile_visual_line(
     oc = _norm_ocr(ocr_text).strip()
     if not oc or not pdf_text.strip():
         return pdf_text
-    pw = pdf_text.split()
-    ow = oc.split()
+    raw_tokens = pdf_text.split()
+    ow = [w for w in oc.split() if any(c.isalnum() for c in w)]
+    alnum_pos = [i for i, w in enumerate(raw_tokens) if any(c.isalnum() for c in w)]
+    pw = [raw_tokens[i] for i in alnum_pos]
     if not pw or not ow:
         return pdf_text
+    punct_before: dict[int, list[str]] = defaultdict(list)
+    cur_slot = 0
+    for idx_rt, rt in enumerate(raw_tokens):
+        if cur_slot < len(alnum_pos) and idx_rt == alnum_pos[cur_slot]:
+            cur_slot += 1
+        else:
+            punct_before[cur_slot].append(rt)
 
     p_folds = [_ascii_fold(_split_punct_sup(w, sup_tokens)[1]) or w for w in pw]
     o_folds = [_ascii_fold(_split_punct_sup(w, frozenset())[1]) or w for w in ow]
     out_words: list[str] = []
+
+    def _emit_p(p_idx: int, word_val: str | None) -> None:
+        if p_idx in punct_before:
+            out_words.extend(punct_before[p_idx])
+        if word_val is not None:
+            out_words.append(word_val)
 
     def _try_merge_two(w1: str, w2: str, target_o: str) -> str | None:
         if _has_foreign_letters(target_o) or _bad(target_o):
@@ -342,9 +357,10 @@ def reconcile_visual_line(
     for tag, i1, i2, j1, j2 in SequenceMatcher(None, p_folds, o_folds, autojunk=False).get_opcodes():
         if tag == "equal":
             for k in range(i2 - i1):
-                out_words.append(_reconcile_word_pair(pw[i1 + k], ow[j1 + k], sup_tokens))
+                _emit_p(i1 + k, _reconcile_word_pair(pw[i1 + k], ow[j1 + k], sup_tokens))
         elif tag == "delete":
-            out_words.extend(pw[i1:i2])
+            for p_k in range(i1, i2):
+                _emit_p(p_k, pw[p_k])
         elif tag == "insert":
             # Keep short functional word dropped completely from PDF only if clean
             for w_ins in ow[j1:j2]:
@@ -354,8 +370,8 @@ def reconcile_visual_line(
             p_chunk = pw[i1:i2]
             o_chunk = ow[j1:j2]
             if len(p_chunk) == len(o_chunk):
-                for p_w, o_w in zip(p_chunk, o_chunk):
-                    out_words.append(_reconcile_word_pair(p_w, o_w, sup_tokens))
+                for k_c, (p_w, o_w) in enumerate(zip(p_chunk, o_chunk)):
+                    _emit_p(i1 + k_c, _reconcile_word_pair(p_w, o_w, sup_tokens))
             elif len(p_chunk) == 2 * len(o_chunk):
                 merged_all: list[str] = []
                 ok_all = True
@@ -366,9 +382,12 @@ def reconcile_visual_line(
                         break
                     merged_all.append(m_res)
                 if ok_all:
-                    out_words.extend(merged_all)
+                    for idx_o, m_val in enumerate(merged_all):
+                        _emit_p(i1 + 2 * idx_o, m_val)
+                        _emit_p(i1 + 2 * idx_o + 1, None)
                 else:
-                    out_words.extend(p_chunk)
+                    for k_c, p_w in enumerate(p_chunk):
+                        _emit_p(i1 + k_c, p_w)
             else:
                 # Greedy scan with adjacent 2->1 merge + 1->1 match
                 pi_c, oi_c = 0, 0
@@ -376,7 +395,8 @@ def reconcile_visual_line(
                     if pi_c + 1 < len(p_chunk) and oi_c < len(o_chunk):
                         m2 = _try_merge_two(p_chunk[pi_c], p_chunk[pi_c + 1], o_chunk[oi_c])
                         if m2 is not None:
-                            out_words.append(m2)
+                            _emit_p(i1 + pi_c, m2)
+                            _emit_p(i1 + pi_c + 1, None)
                             pi_c += 2
                             oi_c += 1
                             continue
@@ -384,13 +404,15 @@ def reconcile_visual_line(
                         pf_c = _ascii_fold(_split_punct_sup(p_chunk[pi_c], sup_tokens)[1])
                         of_c = _ascii_fold(_split_punct_sup(o_chunk[oi_c], frozenset())[1])
                         if pf_c and of_c and SequenceMatcher(None, pf_c, of_c).ratio() >= 0.50:
-                            out_words.append(_reconcile_word_pair(p_chunk[pi_c], o_chunk[oi_c], sup_tokens))
+                            _emit_p(i1 + pi_c, _reconcile_word_pair(p_chunk[pi_c], o_chunk[oi_c], sup_tokens))
                             pi_c += 1
                             oi_c += 1
                             continue
-                    out_words.append(p_chunk[pi_c])
+                    _emit_p(i1 + pi_c, p_chunk[pi_c])
                     pi_c += 1
 
+    if len(pw) in punct_before:
+        out_words.extend(punct_before[len(pw)])
     return " ".join(out_words)
 
 
@@ -1279,12 +1301,25 @@ def _repair_clearscan_markdown(pdf_path: str | Path, markdown: str) -> tuple[str
 
                 if batch_imgs:
                     onnx_out = _onnx_recognize(batch_imgs, batch_size=8)
-                    for ci_idx, (txt, conf), im in zip(batch_cis, onnx_out, batch_imgs):
+                    for ci_idx, (txt, conf), _im in zip(batch_cis, onnx_out, batch_imgs):
                         cr = crops[ci_idx]
-                        if cr.is_display and (not txt or conf < 0.82 or _has_foreign_letters(txt)):
-                            surya_queue.append((ci_idx, im))
+                        if cr.is_display and (not txt or conf < 0.62 or _has_foreign_letters(txt)):
+                            w_p, h_p = page_dims[cr.page_idx]
+                            bx0, by0, bx1, by1 = cr.bbox
+                            sc_box = (
+                                max(0.0, bx0 - 3.0),
+                                max(0.0, by0 - 2.5),
+                                max(0.0, w_p - (bx1 + 3.0)),
+                                max(0.0, h_p - (by1 + 2.5)),
+                            )
+                            hi_im = pdf[cr.page_idx].render(scale=4.5, crop=sc_box).to_pil().convert("RGB")
+                            surya_queue.append((ci_idx, hi_im))
                         else:
                             cache[crop_keys[ci_idx]] = txt
+                print(
+                    f"ClearScan repair: pages {min(chunk_start + 50, len(miss_pages))}/{len(miss_pages)} cached",
+                    flush=True,
+                )
                 cpath.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
 
             if surya_queue:
@@ -1414,6 +1449,7 @@ def _splice_reconciled_stream(
     #    flank2[(prev_fold, next_fold)] -> Counter[(rec_tok1, rec_tok2)]
     #    left2[(prev2_fold, prev1_fold)] -> Counter[rec_tok]
     #    right2[(next1_fold, next2_fold)] -> Counter[rec_tok]
+    gt_tokens = [t for t in gt_tokens if any(c.isalnum() for c in t)]
     flank1: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
     flank2: dict[tuple[str, str], Counter[tuple[str, str]]] = defaultdict(Counter)
     left2: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
@@ -1436,16 +1472,26 @@ def _splice_reconciled_stream(
         if i + 2 < n_gt and gt_folds[i + 1] and gt_folds[i + 2]:
             right2[(gt_folds[i + 1], gt_folds[i + 2])][w_cur] += 1
 
-    # Also collect unambiguous direct (pdf_bad -> rec_good) votes for remaining _bad/\ufffd words
+    # Also collect unambiguous direct (pdf_bad -> rec_good) votes for remaining _bad/\ufffd/suspect words
     direct_bad_votes: dict[str, Counter[str]] = defaultdict(Counter)
     for _, pdf_ln, rec_ln, _ in reconciled_lines:
         if pdf_ln == rec_ln:
             continue
-        pw, rw = pdf_ln.split(), rec_ln.split()
+        pw = [w for w in pdf_ln.split() if any(c.isalnum() for c in w)]
+        rw = [w for w in rec_ln.split() if any(c.isalnum() for c in w)]
         if len(pw) == len(rw):
             for p_t, r_t in zip(pw, rw):
-                if p_t != r_t and (_bad(p_t) or "\ufffd" in p_t) and not _bad(r_t) and not _has_foreign_letters(r_t):
-                    direct_bad_votes[p_t][r_t] += 1
+                p_c, r_c = _core(p_t), _core(r_t)
+                if p_c != r_c and p_c and r_c and not _bad(r_c) and not _has_foreign_letters(r_c):
+                    if _bad(p_c) or "\ufffd" in p_t:
+                        direct_bad_votes[p_c][r_c] += 1
+                    elif len(p_c) >= 5 and _phon_suspect(p_c) and not _phon_suspect(r_c):
+                        direct_bad_votes[p_c][r_c] += 1
+                        if "'" in p_c and "'" in r_c:
+                            ps, p_suf = p_c.split("'", 1)
+                            rs, r_suf = r_c.split("'", 1)
+                            if ps != rs and p_suf == r_suf and len(ps) >= 5 and _phon_suspect(ps) and not _phon_suspect(rs):
+                                direct_bad_votes[ps][rs] += 1
 
     def _accept_anchor_swap(md_phrase: str, rec_phrase: str) -> bool:
         if md_phrase == rec_phrase:
@@ -1478,8 +1524,11 @@ def _splice_reconciled_stream(
 
     # 4. Tokenize Markdown preserving exact whitespace and splice non-table/non-heading lines + headings
     parts = re.split(r"(\s+)", out)
-    # Word indices in `parts` are even indices where parts[idx] is non-empty and not whitespace
-    word_pos = [idx for idx in range(0, len(parts), 2) if parts[idx]]
+    word_pos = [
+        idx
+        for idx in range(0, len(parts), 2)
+        if parts[idx] and (any(c.isalnum() for c in parts[idx]) or _is_protected_md_token(parts[idx]))
+    ]
     n_wp = len(word_pos)
 
     def _tok_fold(wp_i: int) -> str:
@@ -1603,15 +1652,47 @@ def _splice_reconciled_stream(
                             w_i += 1
                             continue
 
-        # Direct unambiguous _bad/\ufffd fallback
-        if base_cur in direct_bad_votes and len(direct_bad_votes[base_cur]) == 1:
-            rec_one = next(iter(direct_bad_votes[base_cur]))
-            nt = _transfer_punct_and_callout(cur_tok, rec_one)
-            if nt != cur_tok:
-                applied[cur_tok] = nt
-                parts[cur_pidx] = nt
+        # Direct unambiguous _bad/\ufffd/suspect fallback
+        base_core = _core(base_cur)
+        if base_core in direct_bad_votes:
+            dv = direct_bad_votes[base_core]
+            rec_one, cnt_v = dv.most_common(1)[0]
+            tot_v = sum(dv.values())
+            if (len(dv) == 1 and (_bad(base_core) or "\ufffd" in base_cur or cnt_v >= 2)) or (
+                cnt_v >= 3 and cnt_v >= 0.85 * tot_v and _accept_anchor_swap(base_cur, rec_one)
+            ):
+                nt = _transfer_punct_and_callout(cur_tok, rec_one)
+                if nt != cur_tok:
+                    applied[cur_tok] = nt
+                    parts[cur_pidx] = nt
 
         w_i += 1
+
+    # Second right-to-left 1-to-1 pass so multi-word corrupt runs cascade from healed right neighbors
+    word_pos2 = [
+        idx
+        for idx in range(0, len(parts), 2)
+        if parts[idx] and (any(c.isalnum() for c in parts[idx]) or _is_protected_md_token(parts[idx]))
+    ]
+    parts, word_pos = parts, word_pos2
+    n_wp = len(word_pos)
+    for w_i in range(n_wp - 1, -1, -1):
+        cur_pidx = word_pos[w_i]
+        cur_tok = parts[cur_pidx]
+        if _is_protected_md_token(cur_tok):
+            continue
+        base_cur, _ = _strip_md_callout(cur_tok)
+        prev_f = _tok_fold(w_i - 1) if w_i > 0 and _same_para(w_i - 1, w_i) else ""
+        next_f = _tok_fold(w_i + 1) if w_i + 1 < n_wp and _same_para(w_i, w_i + 1) else ""
+        if prev_f and next_f:
+            cand_ctr = flank1.get((prev_f, next_f))
+            if cand_ctr and len(cand_ctr) == 1:
+                rec_one = next(iter(cand_ctr))
+                if _accept_anchor_swap(base_cur, rec_one):
+                    nt = _transfer_punct_and_callout(cur_tok, rec_one)
+                    if nt != cur_tok:
+                        applied[cur_tok] = nt
+                        parts[cur_pidx] = nt
 
     rebuilt = "".join(parts)
     for k, orig in fences.items():

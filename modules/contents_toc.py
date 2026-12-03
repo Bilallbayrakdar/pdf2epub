@@ -865,7 +865,6 @@ def link_contents(markdown: str, pdf_path: Path | str | None = None) -> tuple[st
         while (
             cur.kind == "table"
             and not cur.has_page
-            and not cur.roman_hint
             and not _BOLUM.match(cur.clean_title)
             and _slug(cur.clean_title) not in _GENERIC_PARTS
             and not (layout is not None and cur.clean_title.isupper() and fuzzy_layout_key(cur.clean_title) in layout.part_divider_keys)
