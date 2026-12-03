@@ -6,6 +6,8 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import NamedTuple
 
+from modules.pdf_layout import BookLayoutProfile, extract_book_layout, fuzzy_layout_key
+
 _FUZZY = str.maketrans(
     {
         "ı": "i", "İ": "i", "I": "i", "l": "i", "1": "i", "0": "o",
@@ -24,7 +26,8 @@ _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
 _PAGE_PAIR = re.compile(r"([^,]+?)\s*,\s*(\d{1,4})(?=\s|$)")
 _TOC_PAIR_LINE = re.compile(r"^(?:[^,\n]{2,80}?,\s*\d{1,4}\s*)+$")
 _TABLE_SEP = re.compile(r"^\|[\s|:-]+\|$")
-_BOLUM = re.compile(r"^([IVXLCDMivxlcdm1l\d.]*)\s*Bölüm\s*$", re.I)
+_BOLUM = re.compile(r"^([IVXLCDMivxlcdm1l\d.]*)\s*(?:Bölüm|Kitap)\s*$", re.I)
+_SUMMARY_BOLUM_RE = re.compile(r"^[IVXLCDMivxlcdm1l\d]+\.\s*(?:Bölüm|Kitap)\s*\(", re.I)
 _BOOK_CHAP_RE = re.compile(
     r"^(?:[IVXLCDM\d]+\.\s*(?:Kitap|Bölüm|Kısım|Sahne)|Kitap\s+[IVXLCDM\d]+|Bölüm\s+[IVXLCDM\d]+)\b",
     re.I,
@@ -51,7 +54,7 @@ def _int_to_roman(n: int) -> str:
 for _n in range(1, 60):
     _VALID_ROMANS[_int_to_roman(_n)] = _n
 
-_MAJOR_SECTIONS = {"onsoz", "odysseia", "ekler", "ek", "takdim", "giris"}
+_GENERIC_PARTS = frozenset({"onsoz", "giris", "takdim", "ek", "ekler", "sonsoz", "kaynakca", "dizin", "notlar"})
 _CONSONANTS = set("bcçdfgğhjklmnprsştvyzqxwBCÇDFGĞHJKLMNPRSŞTVYZQXW")
 _TR_DIACRITICS = set("ÇĞİÖŞÜçğıöşüâîû")
 
@@ -108,11 +111,13 @@ def _clean_inline(text: str) -> str:
     text = re.sub(r"<br\s*/?>", " ", text, flags=re.I)
     text = re.sub(r"<sup>\s*([A-Za-zÇĞİÖŞÜçğıöşü]+)\s*</sup>", r"\1", text, flags=re.I)
     text = re.sub(r"<[^>]+>", "", text)
-    text = re.sub(r"[*_`·\\]+", "", text)
+    text = re.sub(r"[*_`·•\\]+", "", text)
+    text = re.sub(r"(?<![A-Za-zÇĞİÖŞÜçğıöşü])[1iIlİı/]/(?=[A-Za-zÇĞİÖŞÜçğıöşü])", "il", text)
     text = re.sub(r"(?<=[A-Za-zÇĞİÖŞÜçğıöşü])/(?=[A-Za-zÇĞİÖŞÜçğıöşü])", "l", text)
     text = re.sub(r"\s*'\s*", "'", text)
     text = re.sub(r"\bİI(?=[a-zçğıöşü])", "İ", text)
-    return re.sub(r"\s+", " ", text).strip(" -–·.")
+    s = re.sub(r"\s+", " ", text).strip(" -–·•.")
+    return re.sub(r"\bBölü$", "Bölüm", s)
 
 
 def _is_toc_line(stripped: str) -> bool:
@@ -156,7 +161,10 @@ def _parse_roman_prefix(text: str) -> tuple[str, str]:
     if m := re.match(r"^([IVXLCDMivxlcdm1l]{1,6})\.\s+(.+)$", text):
         raw = m.group(1)
         norm = raw.upper().replace("L", "I") if raw.islower() and set(raw) <= {"l", "v", "x", "i"} else raw.upper()
-        norm = {"M": "III", "XVD": "XVII", "XVM": "XVIII", "VLL": "VII", "VLLL": "VIII", "LL": "II"}.get(norm, norm)
+        norm = {
+            "M": "III", "IVI": "IV", "XVD": "XVII", "XVM": "XVIII",
+            "VLL": "VII", "VLLL": "VIII", "LL": "II",
+        }.get(norm, norm)
         if norm in _VALID_ROMANS or set(raw.lower()) <= set("ivxlcdm1"):
             return (norm if norm in _VALID_ROMANS else raw.upper()), m.group(2).strip()
     return "", text
@@ -192,6 +200,8 @@ def _sim_fast(
     tg_prep: tuple[str, list[str]],
     target: _BodyTarget,
 ) -> float:
+    if it_prep[2] is not None and it_prep[0] in ("boium", "bolum", "kitap", ""):
+        return (0.98 + (0.002 if target.level == 1 else 0.0)) if target.roman_num == it_prep[2] else 0.05
     kt, wt = (it_prep[0], it_prep[1]) if target.roman_num is not None and it_prep[0] else full_prep
     kh, wh = tg_prep
     if not kt or not kh:
@@ -332,7 +342,8 @@ def _reconcile_titles(toc_item: _TocItem, target: _BodyTarget) -> tuple[str, str
     t_str = _clean_inline(toc_sub if target.roman_num is not None and toc_sub else toc_item.clean_title)
     b_str = _clean_inline(target.title)
     if target.roman_num is not None:
-        t_str = re.sub(r"\b[IVXLC]{1,5}\.\s+", "", t_str).strip(" -–")
+        t_str = re.sub(r"\b[IVXLCDM]{1,6}\.\s+", "", t_str).strip(" -–")
+        b_str = re.sub(r"^[IVXLCDM\d]{1,6}\.\s+", "", b_str).strip(" -–")
 
     dashes = _dash_positions(b_str) | (_dash_positions(t_str) if " – " in t_str or " - " in t_str else set())
     t_words = [w for w in re.split(r"[\s\-–—]+", t_str) if w]
@@ -392,12 +403,70 @@ def _reconcile_titles(toc_item: _TocItem, target: _BodyTarget) -> tuple[str, str
 
     if target.roman_num is not None:
         rom = _int_to_roman(target.roman_num)
+        if target.sub_line is None and clean_sub.lower() in ("bölüm", "kitap", "kısım", "sahne"):
+            full_lbl = f"{rom}. {clean_sub}"
+            return full_lbl, None, full_lbl
         return f"{rom}. {clean_sub}", f"{rom}. Bölüm", clean_sub
     return clean_sub, None, clean_sub
 # @end MD-EPUB-TOC-RECON
 
 
-def _collect_body_targets(lines: list[str], end: int) -> list[_BodyTarget]:
+def _heal_toc_romans(items: list[_TocItem]) -> list[_TocItem]:
+    out = list(items)
+    n = len(out)
+    i = 0
+    while i < n:
+        if not _BOLUM.match(out[i].clean_title):
+            i += 1
+            continue
+        j = i + 1
+        while j < n and _BOLUM.match(out[j].clean_title):
+            j += 1
+        run_len = j - i
+        if run_len >= 3:
+            nums = [_VALID_ROMANS.get(out[k].roman_hint) for k in range(i, j)]
+            offsets = Counter(val - pos for pos, val in enumerate(nums) if val is not None)
+            if offsets:
+                best_off, best_cnt = offsets.most_common(1)[0]
+                if best_cnt >= max(2, run_len // 2):
+                    for pos in range(run_len):
+                        exp_val = pos + best_off
+                        if 1 <= exp_val <= 59 and nums[pos] != exp_val:
+                            rom = _int_to_roman(exp_val)
+                            unit = "Kitap" if "kitap" in out[i + pos].clean_title.lower() else "Bölüm"
+                            out[i + pos] = out[i + pos]._replace(
+                                clean_title=f"{rom}. {unit}",
+                                roman_hint=rom,
+                            )
+        i = j
+    return out
+
+
+def _is_part_item(
+    clean_title: str,
+    has_page: bool,
+    roman_hint: str,
+    next_has_roman: bool,
+    layout: BookLayoutProfile | None = None,
+    target_has_roman: bool = False,
+) -> bool:
+    if roman_hint or target_has_roman or _BOLUM.match(clean_title):
+        return False
+    sl = _slug(clean_title)
+    if sl in _GENERIC_PARTS:
+        return True
+    if not clean_title.isupper():
+        return False
+    if next_has_roman:
+        return True
+    if layout is not None and fuzzy_layout_key(clean_title) in layout.part_divider_keys:
+        return True
+    return not has_page
+
+
+def _collect_body_targets(
+    lines: list[str], end: int, layout: BookLayoutProfile | None = None
+) -> list[_BodyTarget]:
     raw_headings: list[tuple[int, int, str]] = []
     for n in range(end, len(lines)):
         if m := _HEADING.match(lines[n]):
@@ -407,22 +476,44 @@ def _collect_body_targets(lines: list[str], end: int) -> list[_BodyTarget]:
                 continue
             raw_headings.append((n, lvl, txt))
 
+    rkeys = set(layout.running_header_keys) if layout is not None else set()
+    has_h1_bolum = any(lvl == 1 and _BOLUM.match(_clean_inline(txt)) for _, lvl, txt in raw_headings)
+
     targets: list[_BodyTarget] = []
     seen_major_slugs: set[str] = set()
+    seen_romans: set[int] = set()
     idx = 0
     while idx < len(raw_headings):
         n, lvl, txt = raw_headings[idx]
         clean_txt = _clean_inline(txt)
+        fk = fuzzy_layout_key(clean_txt)
+        if lvl >= 3 and rkeys and _matches_running_key(fk, rkeys):
+            idx += 1
+            continue
+        if _SUMMARY_BOLUM_RE.match(clean_txt):
+            idx += 1
+            continue
         bm = _BOLUM.match(clean_txt)
         if bm and idx + 1 < len(raw_headings):
             n2, lvl2, txt2 = raw_headings[idx + 1]
             between = [lines[k].strip() for k in range(n + 1, n2) if lines[k].strip()]
             if not between and not _BOLUM.match(_clean_inline(txt2)) and lvl2 <= 3:
                 rnum = _parse_bolum_roman(bm.group(1))
+                if rnum is not None:
+                    seen_romans.add(rnum)
                 targets.append(_BodyTarget(n, n2, 1, rnum, _clean_inline(txt2)))
                 idx += 2
                 continue
         if bm:
+            rnum = _parse_bolum_roman(bm.group(1))
+            if (has_h1_bolum and lvl >= 2) or (lvl >= 3 and rnum in seen_romans):
+                idx += 1
+                continue
+            unit = "Kitap" if "kitap" in clean_txt.lower() else "Bölüm"
+            canon_b = f"{_int_to_roman(rnum)}. {unit}" if rnum else clean_txt
+            if rnum is not None:
+                seen_romans.add(rnum)
+            targets.append(_BodyTarget(n, None, lvl, rnum, canon_b))
             idx += 1
             continue
         sl = _key(clean_txt)
@@ -437,15 +528,19 @@ def _collect_body_targets(lines: list[str], end: int) -> list[_BodyTarget]:
         targets.append(_BodyTarget(n, None, lvl, None, clean_txt))
         idx += 1
 
-    bolum_idxs = [k for k, t in enumerate(targets) if t.sub_line is not None]
+    bolum_idxs = [k for k, t in enumerate(targets) if t.roman_num is not None or t.sub_line is not None]
     for pos, k in enumerate(bolum_idxs):
         prev_num = targets[bolum_idxs[pos - 1]].roman_num if pos > 0 else 0
         next_num = targets[bolum_idxs[pos + 1]].roman_num if pos + 1 < len(bolum_idxs) else None
         cur = targets[k].roman_num
         if prev_num and next_num and next_num - prev_num == 2 and cur != prev_num + 1:
-            targets[k] = targets[k]._replace(roman_num=prev_num + 1)
+            fixed_num = prev_num + 1
+            new_t = f"{_int_to_roman(fixed_num)}. Bölüm" if targets[k].sub_line is None else targets[k].title
+            targets[k] = targets[k]._replace(roman_num=fixed_num, title=new_t)
         elif cur is None and prev_num:
-            targets[k] = targets[k]._replace(roman_num=prev_num + 1)
+            fixed_num = prev_num + 1
+            new_t = f"{_int_to_roman(fixed_num)}. Bölüm" if targets[k].sub_line is None else targets[k].title
+            targets[k] = targets[k]._replace(roman_num=fixed_num, title=new_t)
     return targets
 
 
@@ -508,9 +603,6 @@ def _matches_running_key(sk: str, rkeys: set[str]) -> bool:
     return False
 
 
-_PDF_TOP_KEYS_CACHE: dict[str, set[str]] = {}
-
-
 def _cluster_running_keys(keys: list[str], pdf_path: Path | str | None = None) -> set[str]:
     counts = Counter(k for k in keys if len(k) >= 4)
     clusters: list[list[str]] = []
@@ -525,28 +617,9 @@ def _cluster_running_keys(keys: list[str], pdf_path: Path | str | None = None) -
             clusters.append([k])
     rkeys = {cl[0] for cl in clusters if sum(counts[x] for x in cl) >= 3}
 
-    if pdf_path and Path(pdf_path).is_file():
-        pkey = str(Path(pdf_path).resolve())
-        if pkey not in _PDF_TOP_KEYS_CACHE:
-            import pypdfium2 as pdfium
-
-            pdf = pdfium.PdfDocument(pkey)
-            try:
-                top_counts: Counter[str] = Counter()
-                for page in pdf:
-                    tp = page.get_textpage()
-                    for ln in tp.get_text_bounded().splitlines():
-                        s = ln.strip()
-                        if not s or re.fullmatch(r"[\d\sIVXLCDMivxlcdm.]{1,8}", s):
-                            continue
-                        tk = _key(_clean_inline(s))
-                        if len(tk) >= 4:
-                            top_counts[tk] += 1
-                        break
-                _PDF_TOP_KEYS_CACHE[pkey] = {tk for tk, c in top_counts.items() if c >= 3}
-            finally:
-                pdf.close()
-        rkeys |= _PDF_TOP_KEYS_CACHE[pkey]
+    layout = extract_book_layout(pdf_path)
+    if layout is not None:
+        rkeys |= {_key(rk) for rk in layout.running_header_keys if len(_key(rk)) >= 4}
     return rkeys
 
 
@@ -680,6 +753,7 @@ def link_contents(markdown: str, pdf_path: Path | str | None = None) -> tuple[st
         out_md, ents = _synthesize_tocless_chapters(lines, masked_md, pdf_path)
         return _restore(out_md), ents
 
+    layout = extract_book_layout(pdf_path)
     if "{:" in lines[start]:
         link_re = re.compile(r"^\[((?:\\.|[^\]])+)\]\(#(ch-\d+)\)$")
         parsed_rows: list[tuple[str, str, str]] = []
@@ -705,15 +779,20 @@ def link_contents(markdown: str, pdf_path: Path | str | None = None) -> tuple[st
                 elif _clean_inline(inner):
                     parsed_rows.append((_clean_inline(inner), "", ""))
         if any(a for _, _, a in parsed_rows):
-            has_parts = any(
-                _slug(lbl) in _MAJOR_SECTIONS or (not pg and not _parse_roman_prefix(lbl)[0] and lbl.isupper())
-                for lbl, pg, _ in parsed_rows
-            )
+            row_flags = [
+                _is_part_item(
+                    lbl,
+                    bool(pg),
+                    _parse_roman_prefix(lbl)[0],
+                    bool(idx_r + 1 < len(parsed_rows) and _parse_roman_prefix(parsed_rows[idx_r + 1][0])[0]),
+                    layout,
+                )
+                for idx_r, (lbl, pg, _) in enumerate(parsed_rows)
+            ]
+            has_parts = any(row_flags)
             seen_part = False
             idem_entries: list[TocEntry] = []
-            for lbl, pg, anc in parsed_rows:
-                rom, _ = _parse_roman_prefix(lbl)
-                is_part = _slug(lbl) in _MAJOR_SECTIONS or (not pg and not rom and lbl.isupper())
+            for (lbl, _pg, anc), is_part in zip(parsed_rows, row_flags):
                 if is_part:
                     lvl = 1
                     seen_part = True
@@ -777,7 +856,7 @@ def link_contents(markdown: str, pdf_path: Path | str | None = None) -> tuple[st
         if img_ln < end:
             lines[img_ln] = ""
 
-    targets = _collect_body_targets(lines, end)
+    targets = _collect_body_targets(lines, end, layout)
 
     items: list[_TocItem] = []
     k = 0
@@ -786,10 +865,15 @@ def link_contents(markdown: str, pdf_path: Path | str | None = None) -> tuple[st
         while (
             cur.kind == "table"
             and not cur.has_page
-            and _slug(cur.clean_title) not in _MAJOR_SECTIONS
+            and not cur.roman_hint
+            and not _BOLUM.match(cur.clean_title)
+            and _slug(cur.clean_title) not in _GENERIC_PARTS
+            and not (layout is not None and cur.clean_title.isupper() and fuzzy_layout_key(cur.clean_title) in layout.part_divider_keys)
             and k + 1 < len(raw_items)
             and raw_items[k + 1].kind == "table"
             and not raw_items[k + 1].roman_hint
+            and not _BOLUM.match(raw_items[k + 1].clean_title)
+            and not (raw_items[k + 1].clean_title.isupper() and not cur.clean_title.isupper())
         ):
             nxt = raw_items[k + 1]
             sep = " - " if nxt.raw_title.lstrip().startswith(("-", "–")) else " "
@@ -817,26 +901,28 @@ def link_contents(markdown: str, pdf_path: Path | str | None = None) -> tuple[st
         items.append(cur)
         k += 1
 
+    items = _heal_toc_romans(items)
     matched = _align_monotonic_dp(items, targets)
 
-    has_parts = any(
-        _slug(it.clean_title) in _MAJOR_SECTIONS or (it.kind in {"heading", "table"} and not it.has_page and not it.roman_hint)
-        for it in items
-    )
+    part_flags = [
+        _is_part_item(
+            it.clean_title,
+            it.has_page,
+            it.roman_hint,
+            bool(idx_it + 1 < len(items) and items[idx_it + 1].roman_hint),
+            layout,
+            target_has_roman=bool(t_i is not None and targets[t_i].roman_num is not None),
+        )
+        for idx_it, (it, t_i) in enumerate(zip(items, matched))
+    ]
+    has_parts = any(part_flags)
     seen_part = False
     entries: list[TocEntry] = []
     by_line: dict[int, list[tuple[str, str, str]]] = {}
     lines_to_drop: set[int] = set()
     seq = 0
 
-    for item, t_idx in zip(items, matched):
-        is_part = _slug(item.clean_title) in _MAJOR_SECTIONS or (
-            item.kind in {"heading", "table"}
-            and not item.has_page
-            and not item.roman_hint
-            and (t_idx is None or targets[t_idx].roman_num is None)
-            and item.clean_title.isupper()
-        )
+    for item, t_idx, is_part in zip(items, matched, part_flags):
         if is_part:
             level = 1
             seen_part = True

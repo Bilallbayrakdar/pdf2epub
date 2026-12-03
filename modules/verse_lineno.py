@@ -6,9 +6,9 @@ from functools import lru_cache
 import html
 from pathlib import Path
 import markdown as _md
-import pypdfium2 as pdfium
 import regex as re
 
+from modules.pdf_layout import extract_book_layout, fuzzy_layout_key
 from modules.structure_norm import unwrap_verse_counter_tables
 
 _SECTION_SPLIT = re.compile(
@@ -16,7 +16,9 @@ _SECTION_SPLIT = re.compile(
 )
 _ANCHOR_CHECK = re.compile(r"\{:\s*#(?:icindekiler|arka-kapak|ch-\d+)\s*\}")
 _ANCHOR_SPLIT = re.compile(
-    r"(?m)^(?=#{1,6}\s+[^\n]*\{:\s*#(?:icindekiler|arka-kapak|ch-\d+)\s*\})"
+    r"(?m)^(?=#{1,6}\s+[^\n]*\{:\s*#(?:icindekiler|arka-kapak|ch-\d+)\s*\}"
+    r"|#\s+(?:[IVXLCDM\d]+\.\s*(?:Bölüm|Kitap|Kısım|Sahne)|(?:Kitap|Bölüm)\s+[IVXLCDM\d]+)\s*$)",
+    re.I,
 )
 _FENCE_MASK = re.compile(r"(?m)^(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^\1[ \t]*$|\Z)")
 _BOOK_HEAD_RE = re.compile(
@@ -56,6 +58,12 @@ def detect_verse_step(text: str, default_step: int = 5) -> int | None:
     cleaned = re.sub(r"(?<=[.,;?!])\s*<sup>\s*\d+\s*</sup>", " ", cleaned, flags=re.I)
     cleaned = re.sub(r"<sup>\s*(\d+)\s*</sup>", r" \1 ", cleaned, flags=re.I)
     cleaned = re.sub(r"(?m)^(\s*(?:-\s*)?)\d{1,3}\.\s+", r"\1", cleaned)
+    cleaned = re.sub(r"(?m)^([ \t]*-[ \t]+)[Ss](?=[ \t]+\S)", r"\g<1>5", cleaned)
+    cleaned = re.sub(
+        r"(?<!\w)(\d(?:[ \t]{0,2}[0-9OoSs]){1,3})(?!\w)",
+        lambda m: re.sub(r"[ \t]+", "", m.group(1)).translate(_OCR_DIG_MAP),
+        cleaned,
+    )
     cleaned = re.sub(r"(?<!\w)(\d)[ \t]+([0Oo])(?!\w)", lambda m: m.group(1) + "0", cleaned)
     for _ in range(2):
         cleaned = re.sub(
@@ -123,11 +131,7 @@ def detect_verse_step(text: str, default_step: int = 5) -> int | None:
 
 
 def _head_fuzzy(text: str) -> str:
-    s = _ANCHOR_CHECK.sub(" ", text)
-    s = re.sub(r"@@VFN[A-Z]+@@|<[^>]+>|[*_`·\\↓]+", " ", s)
-    s = s.replace("İ", "i").replace("I", "ı").lower()
-    s = s.translate(str.maketrans({"ı": "i", "ş": "s", "ğ": "g", "ü": "u", "ö": "o", "ç": "c", "â": "a", "î": "i", "û": "u", "1": "i", "0": "o"}))
-    return re.sub(r"[^a-z]", "", s)
+    return fuzzy_layout_key(re.sub(r"@@VFN[A-Z]+@@", " ", text))
 
 
 def _normalize_verse_body(body: str, drop_head_keys: set[str] | None = None) -> str:
@@ -361,53 +365,16 @@ def _parse_counter_cluster(raw: str, step: int) -> list[int] | None:
 
 
 def _scan_pdf_right_counters(pdf_path: Path | str | None) -> list[list[tuple[int, str]]]:
-    if not pdf_path or not Path(pdf_path).is_file():
+    layout = extract_book_layout(pdf_path)
+    if layout is None or not layout.verse_margin_counters:
         return []
-    key = str(Path(pdf_path).resolve())
-    if key in _PDF_RIGHT_CACHE:
-        return _PDF_RIGHT_CACHE[key]
-
+    by_page: dict[int, list[tuple[float, int, str]]] = {}
+    for mc in layout.verse_margin_counters:
+        by_page.setdefault(mc.page_index, []).append((-mc.y_mid, mc.value, mc.line_text))
     pages_out: list[list[tuple[int, str]]] = []
-    pdf = pdfium.PdfDocument(key)
-    try:
-        for page in pdf:
-            w, h = page.get_size()
-            tp = page.get_textpage()
-            n_chars = tp.count_chars()
-            txt = tp.get_text_range(0, n_chars) if n_chars else ""
-            if len(txt) != n_chars:
-                continue
-            verse_lns: list[tuple[float, str]] = []
-            right_nums: list[tuple[int, float]] = []
-            for m in re.finditer(r"[^\r\n]+", txt):
-                seg = m.group(0)
-                l_pad = len(seg) - len(seg.lstrip())
-                s = seg.strip()
-                if not s:
-                    continue
-                b = tp.get_charbox(m.start() + l_pad)
-                x0, ym = b[0], 0.5 * (b[1] + b[3])
-                if ym > 0.93 * h or ym < 0.05 * h:
-                    continue
-                if x0 > 0.72 * w:
-                    val = _ocr_int(s)
-                    if val is not None:
-                        right_nums.append((val, ym))
-                elif x0 < 0.65 * w and any(ch.isalpha() for ch in s):
-                    verse_lns.append((ym, s))
-            if right_nums and verse_lns:
-                pairs: list[tuple[float, int, str]] = []
-                for val, ym in right_nums:
-                    best_y, best_s = min(verse_lns, key=lambda vy: abs(vy[0] - ym))
-                    if abs(best_y - ym) <= 5.0:
-                        pairs.append((-ym, val, best_s))
-                if pairs:
-                    pairs.sort()
-                    pages_out.append([(val, vs) for _, val, vs in pairs])
-    finally:
-        pdf.close()
-
-    _PDF_RIGHT_CACHE[key] = pages_out
+    for pi in sorted(by_page):
+        rows = sorted(by_page[pi])
+        pages_out.append([(val, vs) for _, val, vs in rows])
     return pages_out
 
 
@@ -477,6 +444,11 @@ def _relocate_right_margin_dumps(body: str, step: int, pdf_pages: list[list[tupl
                 paras[prev_pi] = f"{paras[prev_pi].rstrip()} {st}"
                 paras[pi] = ""
 
+    pg_prepped = [
+        (pg, {c for c, _ in pg}, dict(pg), [p for _, vs in pg if len(p := _norm_verse_letters(vs)[:12]) >= 6])
+        for pg in pdf_pages
+    ]
+
     for pi in range(0, len(paras), 2):
         para = paras[pi]
         found_clusters: list[tuple[int, int, list[int]]] = []
@@ -494,19 +466,19 @@ def _relocate_right_margin_dumps(body: str, step: int, pdf_pages: list[list[tupl
                 continue
 
             placed_positions: list[tuple[int, int]] = []
-            if pdf_pages:
+            if pg_prepped:
                 para_norm = _norm_verse_letters(clean_para)
                 c_set = set(counters)
                 best_pg = None
                 best_sc = (0, 0)
-                for pg in pdf_pages:
-                    ov = len({c for c, _ in pg} & c_set)
+                for _pg, pg_cset, pg_map, probes in pg_prepped:
+                    ov = len(pg_cset & c_set)
                     if ov == 0:
                         continue
-                    th = sum(1 for _, vs in pg if _norm_verse_letters(vs)[:12] in para_norm)
+                    th = sum(1 for pr in probes if pr in para_norm)
                     if th > 0 and (ov, th) > best_sc:
                         best_sc = (ov, th)
-                        best_pg = dict(pg)
+                        best_pg = pg_map
                 if best_pg:
                     cur_min = 0
                     for c in counters:
@@ -544,22 +516,21 @@ def _relocate_right_margin_dumps(body: str, step: int, pdf_pages: list[list[tupl
                     rebuilt = f"{rebuilt[:ins_pos]} {c} {rebuilt[ins_pos:]}".strip()
                 joined = re.sub(r"[ \t]{2,}", " ", f"{rebuilt} {work_after}".strip())
                 para = f"{joined}{extra_tail}" if extra_tail else joined
-        if pdf_pages and para.strip():
+        if pg_prepped and para.strip():
             m_tail_one = re.search(r"(?<=[.!?:…\"”'’)\]])[ \t]+(\d{1,4})[ \t]*$", para)
             if m_tail_one and int(m_tail_one.group(1)) % step == 0:
                 tc = int(m_tail_one.group(1))
                 trimmed = para[: m_tail_one.start()].rstrip()
                 t_norm = _norm_verse_letters(trimmed)
-                for pg in pdf_pages:
-                    pg_map = dict(pg)
-                    if tc in pg_map and sum(1 for _, vs in pg if _norm_verse_letters(vs)[:12] in t_norm) >= 2:
+                for _pg, pg_cset, pg_map, probes in pg_prepped:
+                    if tc in pg_cset and sum(1 for pr in probes if pr in t_norm) >= 2:
                         pos_tc = _locate_verse_line_start(trimmed, pg_map[tc], 0)
                         if pos_tc is not None and pos_tc < len(trimmed) - 10:
                             para = re.sub(r"[ \t]{2,}", " ", f"{trimmed[:pos_tc]} {tc} {trimmed[pos_tc:]}").strip()
                             break
             p_norm = _norm_verse_letters(para)
-            for pg in pdf_pages:
-                if sum(1 for _, vs in pg if _norm_verse_letters(vs)[:12] in p_norm) < max(2, len(pg) - 1):
+            for pg, _pg_cset, _pg_map, probes in pg_prepped:
+                if len(probes) < 2 or sum(1 for pr in probes if pr in p_norm) < max(2, len(pg) - 1):
                     continue
                 ins_list: list[tuple[int, int]] = []
                 cur_min = 0

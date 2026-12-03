@@ -648,7 +648,7 @@ def _prepare_markdown(
     markdown_data, toc_entries = link_contents(markdown_data, pdf_path=pdf_path)
     markdown_data, chapter_images = process_markdown_for_images(markdown_data, work_dir_path)
     # @start MD-EPUB-HEAD
-    markdown_data = normalize_heading_hierarchy(markdown_data, doc_hint=md_filename)
+    markdown_data = normalize_heading_hierarchy(markdown_data, doc_hint=md_filename, pdf_path=pdf_path)
     # @end MD-EPUB-HEAD
     # @start PDF-MD-FOOT
     markdown_data = normalize_footnotes_and_breaks(markdown_data, pdf_path=pdf_path)
