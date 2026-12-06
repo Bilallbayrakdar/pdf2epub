@@ -24,7 +24,7 @@ import pypdfium2 as pdfium
 # @start PDF-IR-OCR
 OCR_PROMPT = "Sayfayı markdown olarak yaz."
 DEFAULT_DPI = 150
-DEFAULT_MAX_TOKENS = 4000
+DEFAULT_MAX_TOKENS = 2048
 GGUF_REPO = "moganai/MoganOCR-TR-GGUF"
 GGUF_MODEL_FILE = "MoganOCR-TR-Q8_0.gguf"
 GGUF_MMPROJ_FILE = "mmproj-MoganOCR-TR-F16.gguf"
@@ -165,14 +165,21 @@ def _find_llama_server() -> Path:
     if found:
         return Path(found)
     candidates = [
+        Path("/opt/homebrew/bin/llama-server"),
+        Path("/usr/local/bin/llama-server"),
         *Path.home().glob(".cache/pdf2epub/llama*/**/llama-server"),
         *Path("/tmp/llama-pilot").glob("**/llama-server"),
     ]
     for c in candidates:
         if c.is_file() and os.access(c, os.X_OK):
             return c
+    if platform.system() == "Darwin" and platform.machine() == "arm64":
+        raise FileNotFoundError(
+            "Apple Silicon MLX backend ('mlx-vlm') is not installed and 'llama-server' was not found. "
+            "Run './setup.sh' (recommended: installs mlx-vlm for ~1-2s/page GPU OCR) or 'brew install llama.cpp'."
+        )
     raise FileNotFoundError(
-        "llama-server binary not found. Install llama.cpp or set LLAMA_SERVER_BIN."
+        "llama-server binary not found. Run './setup.sh', install llama.cpp, or set LLAMA_SERVER_BIN."
     )
 
 
@@ -180,6 +187,21 @@ def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+def is_blank_page_image(png_bytes: bytes) -> bool:
+    """Return True if the rendered page image has virtually no ink (pure blank separator page)."""
+    from PIL import Image
+
+    with Image.open(io.BytesIO(png_bytes)) as im:
+        gray = im.convert("L")
+        lo, hi = gray.getextrema()
+        if hi - lo < 15:
+            return True
+        hist = gray.histogram()
+        total = max(1, sum(hist))
+        dark_ratio = sum(hist[:240]) / total
+        return dark_ratio < 0.0005
 
 
 def render_page_png(pdf_path: Path, page_idx: int, dpi: int = DEFAULT_DPI) -> bytes:
@@ -280,7 +302,16 @@ class OcrSession:
         raise TimeoutError("llama-server did not become healthy within 120s")
 
     def ocr_image_bytes(self, png_bytes: bytes, repeat_penalty: float = 1.0) -> str:
-        text = self._infer_once(png_bytes, repeat_penalty=repeat_penalty)
+        if is_blank_page_image(png_bytes):
+            return ""
+        try:
+            text = self._infer_once(png_bytes, repeat_penalty=repeat_penalty)
+        except (TimeoutError, urllib.error.URLError, OSError):
+            if self.backend == "llamacpp" and (self._proc is None or self._proc.poll() is not None):
+                self.close()
+                self._start_llama_server()
+            text = self._infer_once(png_bytes, repeat_penalty=max(repeat_penalty, 1.15))
+            return text
         if repeat_penalty <= 1.0 and has_repetition_loop(text):
             text = self._infer_once(png_bytes, repeat_penalty=1.15)
         return text
@@ -299,6 +330,7 @@ class OcrSession:
                 "temperature": 0.0,
                 "max_tokens": DEFAULT_MAX_TOKENS,
                 "repeat_penalty": repeat_penalty,
+                "stream": True,
                 "chat_template_kwargs": {"enable_thinking": False},
             }
             req = urllib.request.Request(
@@ -307,9 +339,30 @@ class OcrSession:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=600) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            return _clean_vlm_output(data["choices"][0]["message"]["content"])
+            chunks: list[str] = []
+            acc_len = 0
+            next_check = 256
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", "ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == "[DONE]":
+                        break
+                    try:
+                        delta = json.loads(payload)["choices"][0].get("delta", {})
+                    except (ValueError, KeyError, IndexError):
+                        continue
+                    piece = delta.get("content") or ""
+                    if piece:
+                        chunks.append(piece)
+                        acc_len += len(piece)
+                        if repeat_penalty <= 1.0 and acc_len >= next_check:
+                            next_check = acc_len + 160
+                            if has_repetition_loop("".join(chunks)):
+                                break
+            return _clean_vlm_output("".join(chunks))
 
         if self.backend == "mlx":
             import mlx_vlm
