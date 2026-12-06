@@ -75,31 +75,52 @@ def detect_ocr_backend(preferred: str = "auto") -> BackendName:
     return "llamacpp"
 
 
-def has_repetition_loop(text: str) -> bool:
-    """Detect degenerate VLM repetition loops (substring or repeated-line stalls)."""
+_CONTIG_REPEAT_RE = re.compile(r"(.{20,250}?)(?:[\s,;:.]*\1){3,}", re.DOTALL)
+
+
+def find_repetition_loop(text: str) -> str | None:
+    """Return the offending phrase if text contains a local VLM repetition stall, else None."""
     s = text.strip()
     if len(s) < 120:
-        return False
-    # Exact >=30-char substring appearing >=4 times (handles any repeat period)
-    win = 30
-    seen: dict[str, int] = {}
-    for i in range(0, min(len(s), 12000) - win + 1):
-        chunk = s[i : i + win]
-        if len(chunk.strip()) < 20:
-            continue
-        cnt = seen.get(chunk, 0) + 1
-        if cnt >= 4:
-            return True
-        seen[chunk] = cnt
-    # >= 4 identical non-trivial lines
-    line_counts: dict[str, int] = {}
+        return None
+    # 1. Contiguous back-to-back phrase repeat (>= 4 times in a row)
+    m = _CONTIG_REPEAT_RE.search(s)
+    if m and len(m.group(1).strip()) >= 16:
+        return m.group(1).strip()[:80]
+    # 2. >= 4 consecutive identical non-trivial lines
+    prev_ln = ""
+    run = 0
     for ln in s.splitlines():
         k = ln.strip()
-        if len(k) >= 20:
-            line_counts[k] = line_counts.get(k, 0) + 1
-            if line_counts[k] >= 4:
-                return True
-    return False
+        if len(k) >= 20 and k == prev_ln:
+            run += 1
+            if run >= 4:
+                return k[:80]
+        else:
+            prev_ln = k
+            run = 1 if len(k) >= 20 else 0
+    # 3. Local 1,200-char window check (>= 5 repeats of a 30-char chunk catches A-B-A-B stalls
+    #    without flagging Homeric formulas repeated pages apart)
+    win = 30
+    span = 1200
+    step = 600
+    for start in range(0, max(1, len(s) - win), step):
+        seg = s[start : start + span]
+        seen: dict[str, int] = {}
+        for i in range(0, len(seg) - win + 1):
+            chunk = seg[i : i + win]
+            if len(chunk.strip()) < 20:
+                continue
+            cnt = seen.get(chunk, 0) + 1
+            if cnt >= 5:
+                return chunk.strip()[:80]
+            seen[chunk] = cnt
+    return None
+
+
+def has_repetition_loop(text: str) -> bool:
+    """Detect degenerate local VLM repetition loops (not cross-chapter literary refrains)."""
+    return find_repetition_loop(text) is not None
 
 
 def _clean_vlm_output(raw: str) -> str:
@@ -371,10 +392,18 @@ class OcrSession:
             prompt = mlx_vlm.prompt_utils.apply_chat_template(
                 self._mlx_proc, self._mlx_model.config, OCR_PROMPT, num_images=1, enable_thinking=False
             )
-            kwargs = {"max_tokens": DEFAULT_MAX_TOKENS, "temp": 0.0}
+            kwargs: dict[str, object] = {
+                "max_tokens": DEFAULT_MAX_TOKENS,
+                "temp": 0.0,
+                "prefill_step_size": 2048,
+            }
             if repeat_penalty > 1.0:
                 kwargs["repetition_penalty"] = repeat_penalty
-            out = mlx_vlm.generate(self._mlx_model, self._mlx_proc, prompt, [img], **kwargs)
+            try:
+                out = mlx_vlm.generate(self._mlx_model, self._mlx_proc, prompt, [img], **kwargs)
+            except TypeError:
+                kwargs.pop("prefill_step_size", None)
+                out = mlx_vlm.generate(self._mlx_model, self._mlx_proc, prompt, [img], **kwargs)
             txt = out.text if hasattr(out, "text") else str(out)
             return _clean_vlm_output(txt)
 
@@ -392,6 +421,78 @@ class OcrSession:
         new_toks = gen[0, inputs["input_ids"].shape[1]:]
         return _clean_vlm_output(self._hf_proc.decode(new_toks, skip_special_tokens=True))
 
+    def ocr_image_batch(self, png_batch: list[bytes]) -> list[str]:
+        """Batch OCR for Apple Silicon MLX (keeps Metal GPU saturated); falls back cleanly."""
+        if len(png_batch) <= 1 or self.backend != "mlx":
+            return [self.ocr_image_bytes(b) for b in png_batch]
+        try:
+            import mlx.core as mx
+            import mlx_vlm
+            from PIL import Image
+
+            if not hasattr(mlx_vlm, "batch_generate"):
+                return [self.ocr_image_bytes(b) for b in png_batch]
+
+            imgs = [Image.open(io.BytesIO(b)).convert("RGB") for b in png_batch]
+            prompt = mlx_vlm.prompt_utils.apply_chat_template(
+                self._mlx_proc, self._mlx_model.config, OCR_PROMPT, num_images=1, enable_thinking=False
+            )
+            prompts = [prompt] * len(imgs)
+            res = mlx_vlm.batch_generate(
+                self._mlx_model,
+                self._mlx_proc,
+                images=imgs,
+                prompts=prompts,
+                max_tokens=DEFAULT_MAX_TOKENS,
+                temp=0.0,
+            )
+            raw_texts = res.texts if hasattr(res, "texts") else list(res)
+            cleaned = [_clean_vlm_output(str(t)) for t in raw_texts]
+            # Retry only individual pages that looped
+            for i, txt in enumerate(cleaned):
+                if has_repetition_loop(txt):
+                    cleaned[i] = self._infer_once(png_batch[i], repeat_penalty=1.15)
+            mx.clear_cache()
+            return cleaned
+        except Exception:
+            return [self.ocr_image_bytes(b) for b in png_batch]
+
+
+def _iter_prefetched_pages(pdf_path: Path, indices: list[int], dpi: int):
+    """Render PDF pages on a background CPU thread with a persistent PdfDocument handle."""
+    import queue
+    import threading
+
+    q: queue.Queue[tuple[int, bytes | None] | None] = queue.Queue(maxsize=8)
+
+    def _producer() -> None:
+        pdf = pdfium.PdfDocument(str(pdf_path))
+        try:
+            for pi in indices:
+                page = bmp = None
+                try:
+                    page = pdf[pi]
+                    bmp = page.render(scale=dpi / 72.0)
+                    buf = io.BytesIO()
+                    bmp.to_pil().save(buf, format="PNG")
+                    png = buf.getvalue()
+                finally:
+                    bmp = page = None  # type: ignore[assignment]
+                q.put((pi, None if is_blank_page_image(png) else png))
+        finally:
+            pdf.close()
+            gc.collect()
+            q.put(None)
+
+    t = threading.Thread(target=_producer, daemon=True)
+    t.start()
+    while True:
+        item = q.get()
+        if item is None:
+            break
+        yield item
+    t.join(timeout=5)
+
 
 def ocr_pages(
     pdf_path: Path,
@@ -400,18 +501,22 @@ def ocr_pages(
     *,
     backend: str = "auto",
     dpi: int = DEFAULT_DPI,
+    batch_size: int = 0,
     on_progress: Callable[[int, int, int, bool], None] | None = None,
 ) -> dict[int, str]:
-    """OCR requested pages using cache first; only boots model on cache misses."""
+    """OCR requested pages using atomic cache first; self-heals looped cache entries and prefetches."""
     sha1 = pdf_sha1_head(pdf_path)
     cache = OcrPageCache(cache_dir, sha1, CACHE_MODEL_KEY, dpi=dpi)
     results: dict[int, str] = {}
     missing: list[int] = []
+    retry_pages: set[int] = set()
     for idx in page_indices:
         hit = cache.get(idx)
-        if hit is not None:
+        if hit is not None and not has_repetition_loop(hit):
             results[idx] = hit
         else:
+            if hit is not None:
+                retry_pages.add(idx)
             missing.append(idx)
 
     total = len(page_indices)
@@ -423,13 +528,42 @@ def ocr_pages(
         return results
 
     with OcrSession(backend=backend) as sess:
-        for idx in missing:
-            png = render_page_png(pdf_path, idx, dpi=dpi)
-            text = sess.ocr_image_bytes(png)
-            cache.put(idx, text, backend=sess.backend)
-            results[idx] = text
-            done += 1
-            if on_progress:
-                on_progress(done, total, idx, False)
+        eff_batch = batch_size if batch_size > 0 else (4 if sess.backend == "mlx" else 1)
+        pending_ids: list[int] = []
+        pending_pngs: list[bytes] = []
+
+        def _flush() -> None:
+            nonlocal done
+            if not pending_ids:
+                return
+            if eff_batch > 1 and sess.backend == "mlx" and not any(i in retry_pages for i in pending_ids):
+                texts = sess.ocr_image_batch(pending_pngs)
+            else:
+                texts = [
+                    sess.ocr_image_bytes(png, repeat_penalty=1.15 if pi in retry_pages else 1.0)
+                    for pi, png in zip(pending_ids, pending_pngs)
+                ]
+            for pi, text in zip(pending_ids, texts):
+                cache.put(pi, text, backend=sess.backend)
+                results[pi] = text
+                done += 1
+                if on_progress:
+                    on_progress(done, total, pi, False)
+            pending_ids.clear()
+            pending_pngs.clear()
+
+        for pi, png in _iter_prefetched_pages(pdf_path, missing, dpi):
+            if png is None:
+                cache.put(pi, "", backend="blank-skip")
+                results[pi] = ""
+                done += 1
+                if on_progress:
+                    on_progress(done, total, pi, False)
+                continue
+            pending_ids.append(pi)
+            pending_pngs.append(png)
+            if len(pending_ids) >= eff_batch:
+                _flush()
+        _flush()
     return results
 # @end PDF-IR-OCR

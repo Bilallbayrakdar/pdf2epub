@@ -10,7 +10,7 @@ from modules.book_ir import (
     StanzaBlock,
     TextRun,
 )
-from modules.ocr_backend import has_repetition_loop
+from modules.ocr_backend import find_repetition_loop
 from modules.pdf_ir_extract import _is_anomalous_word
 
 # @start PDF-IR-VERIFY
@@ -91,9 +91,12 @@ def verify_book_ir(ir: BookIR, *, strict: bool = True) -> IrQualityReport:
             )
 
         sec_text = "\n".join(sec_chunks)
-        if has_repetition_loop(sec_text):
+        loop_snippet = find_repetition_loop(sec_text)
+        if loop_snippet is not None:
             repetition_loops += 1
-            warnings.append(f"Section {sec.id} ({sec.title}): repetition loop detected")
+            warnings.append(
+                f"Section {sec.id} ({sec.title}): repetition loop detected ({loop_snippet!r})"
+            )
 
         for tok in sec_text.split():
             if any(c.isalpha() for c in tok):
@@ -128,6 +131,9 @@ def verify_book_ir(ir: BookIR, *, strict: bool = True) -> IrQualityReport:
         if corrupt_rate > MAX_CORRUPT_WORD_RATE:
             failures.append(f"corrupt_word_rate={corrupt_rate:.4f} > {MAX_CORRUPT_WORD_RATE}")
         if failures:
-            raise IrVerificationError("BookIR verification failed: " + ", ".join(failures))
+            detail = " | ".join(warnings[:5])
+            raise IrVerificationError(
+                "BookIR verification failed: " + ", ".join(failures) + (f" ({detail})" if detail else "")
+            )
     return report
 # @end PDF-IR-VERIFY

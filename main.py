@@ -39,16 +39,23 @@ def _collect_pdfs(input_path: Path) -> list[Path]:
 
 
 def _process_pdf(pdf_path: Path, args: argparse.Namespace) -> Path:
-    if args.output_path:
+    if args.cache_dir:
+        work_dir = Path(args.cache_dir)
+        epub_path = Path(args.output_path) if args.output_path else Path("output") / f"{pdf_path.stem}.epub"
+        if epub_path.suffix.lower() != ".epub":
+            epub_path = epub_path / f"{pdf_path.stem}.epub"
+    elif args.output_path:
         out_arg = Path(args.output_path)
         if out_arg.suffix.lower() == ".epub":
             epub_path = out_arg
-            work_dir = out_arg.parent / f".{out_arg.stem}_work"
+            legacy_hidden = out_arg.parent / f".{out_arg.stem}_work"
+            visible_work = out_arg.parent / f"{out_arg.stem}_work"
+            work_dir = legacy_hidden if legacy_hidden.exists() and not visible_work.exists() else visible_work
         else:
             work_dir = out_arg / pdf_path.stem
             epub_path = out_arg / f"{pdf_path.stem}.epub"
     else:
-        work_dir = Path("output") / pdf_path.stem
+        work_dir = Path("output") / f"{pdf_path.stem}_work"
         epub_path = Path("output") / f"{pdf_path.stem}.epub"
 
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -57,7 +64,8 @@ def _process_pdf(pdf_path: Path, args: argparse.Namespace) -> Path:
     cls = classify_pdf(pdf_path, force_ocr=args.force_ocr, no_ocr=args.no_ocr)
     print(
         f"[{pdf_path.name}] mode={cls.mode} "
-        f"(zero={cls.zero_text_ratio:.3f}, corrupt={cls.corrupt_word_ratio:.3f}, wide={cls.wide_glyph_ratio:.3f})"
+        f"(zero={cls.zero_text_ratio:.3f}, corrupt={cls.corrupt_word_ratio:.3f}, wide={cls.wide_glyph_ratio:.3f}) "
+        f"| cache={work_dir}"
     )
 
     profile = extract_book_layout(pdf_path)
@@ -79,6 +87,7 @@ def _process_pdf(pdf_path: Path, args: argparse.Namespace) -> Path:
             ocr_targets,
             cache_dir,
             backend=args.ocr_backend,
+            batch_size=args.ocr_batch_size,
             on_progress=_prog,
         )
 
@@ -94,7 +103,15 @@ def _process_pdf(pdf_path: Path, args: argparse.Namespace) -> Path:
         language=args.lang,
     )
     ir_path = save_ir(ir, work_dir / "book.ir.json")
-    rep = verify_book_ir(ir, strict=not args.lenient)
+    try:
+        rep = verify_book_ir(ir, strict=not args.lenient)
+    except Exception as exc:
+        print(
+            f"  IR cached at {ir_path}. To build EPUB immediately without re-running OCR:\n"
+            f"  python main.py --from-ir {ir_path} {epub_path} --lenient",
+            file=sys.stderr,
+        )
+        raise exc
     print(
         f"  IR saved -> {ir_path} | sections={rep.total_sections} words={rep.total_words} "
         f"footnotes={rep.total_footnotes} corrupt={rep.corrupt_word_rate:.4f}"
@@ -131,6 +148,8 @@ def main() -> None:
     parser.add_argument("--profile", choices=("xteink-x4", "standard"), default="xteink-x4")
     parser.add_argument("--unicode-sup", action="store_true", help="Use Unicode superscripts (Stock OS fallback)")
     parser.add_argument("--ocr-backend", choices=("auto", "mlx", "transformers", "llamacpp"), default="auto")
+    parser.add_argument("--ocr-batch-size", type=int, default=0, help="Pages per MLX GPU batch (0=auto: 4 on MLX, 1 on CPU)")
+    parser.add_argument("--cache-dir", type=str, default=None, help="Explicit cache/work directory for ocr_pages and book.ir.json")
     parser.add_argument("--force-ocr", action="store_true", help="Force local MoganOCR-TR even on clean digital PDFs")
     parser.add_argument("--no-ocr", action="store_true", help="Disable OCR and extract PDF text layer directly")
     parser.add_argument("--from-ir", type=str, default=None, help="Compile EPUB directly from existing book.ir.json")
