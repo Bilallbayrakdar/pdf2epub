@@ -88,6 +88,7 @@ def _process_pdf(pdf_path: Path, args: argparse.Namespace) -> Path:
             cache_dir,
             backend=args.ocr_backend,
             batch_size=args.ocr_batch_size,
+            workers=args.ocr_workers,
             on_progress=_prog,
         )
 
@@ -148,6 +149,7 @@ def main() -> None:
     parser.add_argument("--profile", choices=("xteink-x4", "standard"), default="xteink-x4")
     parser.add_argument("--unicode-sup", action="store_true", help="Use Unicode superscripts (Stock OS fallback)")
     parser.add_argument("--ocr-backend", choices=("auto", "mlx", "transformers", "llamacpp"), default="auto")
+    parser.add_argument("--ocr-workers", type=int, default=0, help="Parallel OCR workers / llama-server -np slots (0=auto: 2-3 on Apple Silicon MLX, 4 on Metal llama.cpp, 1 on Linux CPU)")
     parser.add_argument("--ocr-batch-size", type=int, default=1, help="Pages per MLX batch (default: 1; batch_generate is experimental for Qwen3.5)")
     parser.add_argument("--cache-dir", type=str, default=None, help="Explicit cache/work directory for ocr_pages and book.ir.json")
     parser.add_argument("--force-ocr", action="store_true", help="Force local MoganOCR-TR even on clean digital PDFs")

@@ -241,12 +241,36 @@ def render_page_png(pdf_path: Path, page_idx: int, dpi: int = DEFAULT_DPI) -> by
         gc.collect()
 
 
+def default_ocr_workers(backend: BackendName) -> int:
+    """Choose safe parallel worker / continuous-batching slot count for this machine."""
+    is_apple_silicon = platform.system() == "Darwin" and platform.machine() == "arm64"
+    if not is_apple_silicon:
+        return 1
+    mem_gb = 16
+    try:
+        out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], timeout=2).decode().strip()
+        mem_gb = int(out) // (1024 ** 3)
+    except Exception:
+        pass
+    if backend == "llamacpp":
+        # Single llama-server process with Metal continuous batching (-np N)
+        return 4 if mem_gb >= 24 else 2
+    if backend == "mlx":
+        # Separate MLX processes (~2.5 GB each) overlap GPU vision prefill + decode
+        if mem_gb >= 48:
+            return 3
+        if mem_gb >= 24:
+            return 2
+    return 1
+
+
 class OcrSession:
     """Managed local MoganOCR-TR inference session (mlx / transformers / llamacpp)."""
 
-    def __init__(self, backend: str = "auto", threads: int | None = None) -> None:
+    def __init__(self, backend: str = "auto", threads: int | None = None, parallel_slots: int = 1) -> None:
         self.backend: BackendName = detect_ocr_backend(backend)
         self.threads = threads or effective_cpu_threads()
+        self.parallel_slots = max(1, parallel_slots)
         self._proc: subprocess.Popen[bytes] | None = None
         self._port: int = 0
         self._mlx_model = None
@@ -298,6 +322,7 @@ class OcrSession:
         env = os.environ.copy()
         lib_dir = str(server_bin.parent)
         env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+        ctx_size = max(8192, self.parallel_slots * 4096)
         cmd = [
             str(server_bin),
             "-m", model_path,
@@ -305,7 +330,8 @@ class OcrSession:
             "--host", "127.0.0.1",
             "--port", str(self._port),
             "-t", str(self.threads),
-            "-c", "8192",
+            "-c", str(ctx_size),
+            "-np", str(self.parallel_slots),
             "--reasoning-budget", "0",
             "--no-warmup",
         ]
@@ -523,6 +549,30 @@ def _iter_prefetched_pages(pdf_path: Path, indices: list[int], dpi: int):
     t.join(timeout=5)
 
 
+def _mlx_worker_entry(
+    pdf_path_str: str,
+    shard: list[int],
+    retry_pages: set[int],
+    cache_dir_str: str,
+    sha1: str,
+    dpi: int,
+    progress_q: object,
+) -> None:
+    """Top-level spawn worker: runs one dedicated MLX session on its page shard."""
+    pdf_path = Path(pdf_path_str)
+    cache = OcrPageCache(Path(cache_dir_str), sha1, CACHE_MODEL_KEY, dpi=dpi)
+    with OcrSession(backend="mlx") as sess:
+        for pi, png in _iter_prefetched_pages(pdf_path, shard, dpi):
+            if png is None:
+                cache.put(pi, "", backend="blank-skip")
+                progress_q.put((pi, ""))  # type: ignore[attr-defined]
+                continue
+            rp = 1.15 if pi in retry_pages else 1.0
+            text = sess.ocr_image_bytes(png, repeat_penalty=rp)
+            cache.put(pi, text, backend=sess.backend)
+            progress_q.put((pi, text))  # type: ignore[attr-defined]
+
+
 def ocr_pages(
     pdf_path: Path,
     page_indices: list[int],
@@ -531,9 +581,10 @@ def ocr_pages(
     backend: str = "auto",
     dpi: int = DEFAULT_DPI,
     batch_size: int = 0,
+    workers: int = 0,
     on_progress: Callable[[int, int, int, bool], None] | None = None,
 ) -> dict[int, str]:
-    """OCR requested pages using atomic cache first; self-heals looped cache entries and prefetches."""
+    """OCR requested pages using atomic cache first, with parallel MLX workers or llama.cpp continuous batching."""
     sha1 = pdf_sha1_head(pdf_path)
     cache = OcrPageCache(cache_dir, sha1, CACHE_MODEL_KEY, dpi=dpi)
     results: dict[int, str] = {}
@@ -556,9 +607,91 @@ def ocr_pages(
     if not missing:
         return results
 
-    with OcrSession(backend=backend) as sess:
-        # Qwen3.5 hybrid DeltaNet/attention cache is incompatible with mlx_vlm.batch_generate;
-        # default to batch=1 + background CPU prefetch + live stream_generate loop abort.
+    resolved_backend = detect_ocr_backend(backend)
+    eff_workers = workers if workers > 0 else default_ocr_workers(resolved_backend)
+    eff_workers = max(1, min(eff_workers, len(missing)))
+
+    # Multi-process MLX workers: saturates Apple Silicon Metal GPU without broken BatchGenerator
+    if resolved_backend == "mlx" and eff_workers > 1:
+        import multiprocessing as mp
+
+        ctx = mp.get_context("spawn")
+        progress_q = ctx.Queue()
+        shards = [missing[w::eff_workers] for w in range(eff_workers)]
+        procs = [
+            ctx.Process(
+                target=_mlx_worker_entry,
+                args=(str(pdf_path), sh, retry_pages, str(cache_dir), sha1, dpi, progress_q),
+            )
+            for sh in shards if sh
+        ]
+        for p in procs:
+            p.start()
+        try:
+            remaining = len(missing)
+            while remaining > 0:
+                try:
+                    pi, text = progress_q.get(timeout=1.0)
+                    results[pi] = text
+                    done += 1
+                    remaining -= 1
+                    if on_progress:
+                        on_progress(done, total, pi, False)
+                except Exception:
+                    if not any(p.is_alive() for p in procs) and progress_q.empty():
+                        break
+            for p in procs:
+                p.join()
+                if p.exitcode not in (0, None):
+                    raise RuntimeError(f"MLX OCR worker exited with code {p.exitcode}")
+        finally:
+            for p in procs:
+                if p.is_alive():
+                    p.terminate()
+                    p.join(timeout=5)
+        return results
+
+    # llama.cpp continuous batching (-np N) via concurrent HTTP slots to ONE llama-server
+    if resolved_backend == "llamacpp" and eff_workers > 1:
+        from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
+        with OcrSession(backend="llamacpp", parallel_slots=eff_workers) as sess:
+            def _run_one(pi: int, png: bytes) -> tuple[int, str]:
+                rp = 1.15 if pi in retry_pages else 1.0
+                txt = sess.ocr_image_bytes(png, repeat_penalty=rp)
+                cache.put(pi, txt, backend=sess.backend)
+                return pi, txt
+
+            in_flight: set = set()
+            with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                for pi, png in _iter_prefetched_pages(pdf_path, missing, dpi):
+                    if png is None:
+                        cache.put(pi, "", backend="blank-skip")
+                        results[pi] = ""
+                        done += 1
+                        if on_progress:
+                            on_progress(done, total, pi, False)
+                        continue
+                    in_flight.add(pool.submit(_run_one, pi, png))
+                    while len(in_flight) >= eff_workers:
+                        finished, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                        for fut in finished:
+                            r_pi, r_txt = fut.result()
+                            results[r_pi] = r_txt
+                            done += 1
+                            if on_progress:
+                                on_progress(done, total, r_pi, False)
+                while in_flight:
+                    finished, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                    for fut in finished:
+                        r_pi, r_txt = fut.result()
+                        results[r_pi] = r_txt
+                        done += 1
+                        if on_progress:
+                            on_progress(done, total, r_pi, False)
+        return results
+
+    with OcrSession(backend=resolved_backend) as sess:
         eff_batch = max(1, batch_size) if batch_size > 0 else 1
         pending_ids: list[int] = []
         pending_pngs: list[bytes] = []
