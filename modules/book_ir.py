@@ -1,0 +1,1215 @@
+"""Structured BookIR schema, JSON round-trip, and geometry-aligned book assembler."""
+from __future__ import annotations
+
+import gc
+import json
+import os
+import re
+import unicodedata
+from dataclasses import asdict, dataclass, field
+from difflib import SequenceMatcher
+from pathlib import Path
+from statistics import median
+from typing import Any, Literal, Union
+
+import pypdfium2 as pdfium
+
+from modules.pdf_ir_extract import (
+    PageGeom,
+    SupAnchor,
+    VisualLine,
+    extract_page_geoms,
+)
+from modules.pdf_layout import BookLayoutProfile, extract_book_layout
+
+# @start PDF-IR-MODEL
+SCHEMA_VERSION = 1
+
+_HEADER_TAG_RE = re.compile(r"<header>[\s\S]*?</header>", re.IGNORECASE)
+_FOOTER_TAG_RE = re.compile(r"<footer>[\s\S]*?</footer>", re.IGNORECASE)
+_INLINE_MD_RE = re.compile(
+    r"(\*\*[^*]+\*\*|\*[^*\n]+\*|<sup>[^<]+</sup>|\[\^([^\]]+)\])"
+)
+_BARE_PAGE_NUM_RE = re.compile(r"^\s*(?:\d{1,4}|[ivxlcdmIVXLCDM]{1,7})\s*$")
+_FOOTNOTE_LINE_RE = re.compile(r"^\s*(?:(\d{1,3})[.)]?|([*†‡§]))\s+(.+)$")
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
+_HTML_TR_RE = re.compile(r"<tr\b[^>]*>([\s\S]*?)</tr>", re.IGNORECASE)
+_HTML_CELL_RE = re.compile(r"<(th|td)\b[^>]*>([\s\S]*?)</\1>", re.IGNORECASE)
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_TRAILING_HYPHEN_RE = re.compile(r"([A-Za-zÇĞİÖŞÜçğıöşü])[-‐‑\u00ad\x02]\s*$")
+_SENTENCE_END_RE = re.compile(r'[.!?…:"”»\)\]]\s*$')
+_TOC_PAGE_NUM_RE = re.compile(r"^(.*?)\s*[\.\s·…]{2,}\s*(\d{1,4}|[ivxlcdmIVXLCDM]{1,7})\s*$")
+_TOC_SPACE_NUM_RE = re.compile(r"^(.*\S)\s+(\d{1,4}|[ivxlcdmIVXLCDM]{1,7})\s*$")
+_FOLD_TRANS = str.maketrans("çğıİöşüâîûÇĞÖŞÜÂÎÛ", "cgiiosuaiucgosuaiu")
+
+
+@dataclass
+class TextRun:
+    text: str
+    italic: bool = False
+    bold: bool = False
+    sup: bool = False
+    footnote_ref: str | None = None
+    href: str | None = None
+
+
+@dataclass
+class VerseLine:
+    line_num: int | None
+    runs: list[TextRun]
+
+
+@dataclass
+class HeadingBlock:
+    level: int
+    text: str
+    id: str | None = None
+    kind: Literal["heading"] = "heading"
+
+
+@dataclass
+class ParagraphBlock:
+    runs: list[TextRun]
+    role: str = "body"
+    kind: Literal["paragraph"] = "paragraph"
+
+
+@dataclass
+class StanzaBlock:
+    lines: list[VerseLine]
+    kind: Literal["stanza"] = "stanza"
+
+
+@dataclass
+class TableBlock:
+    headers: list[str]
+    rows: list[list[str]]
+    kind: Literal["table"] = "table"
+
+
+@dataclass
+class FigureBlock:
+    src: str
+    alt: str = ""
+    caption: str = ""
+    kind: Literal["figure"] = "figure"
+
+
+Block = Union[HeadingBlock, ParagraphBlock, StanzaBlock, TableBlock, FigureBlock]
+
+
+@dataclass
+class FootnoteDef:
+    id: str
+    marker: str
+    runs: list[TextRun]
+
+
+@dataclass
+class TocEntry:
+    title: str
+    level: int
+    section_id: str
+    target_id: str | None = None
+    page_label: str = ""
+
+
+@dataclass
+class Section:
+    id: str
+    title: str
+    subtitle: str = ""
+    level: int = 1
+    kind: str = "chapter"
+    blocks: list[Block] = field(default_factory=list)
+    footnotes: list[FootnoteDef] = field(default_factory=list)
+
+
+@dataclass
+class BookMetadata:
+    title: str
+    author: str = ""
+    language: str = "tr"
+    identifier: str = ""
+    publisher: str = ""
+    translator: str = ""
+    cover_image: str | None = None
+
+
+@dataclass
+class BookIR:
+    schema_version: int
+    metadata: BookMetadata
+    toc: list[TocEntry]
+    sections: list[Section]
+    figures: list[str] = field(default_factory=list)
+
+
+def _fold(s: str) -> str:
+    s = unicodedata.normalize("NFC", s).replace("\x02", "").replace("\u00ad", "")
+    s = s.translate(_FOLD_TRANS).lower()
+    return re.sub(r"[^a-z0-9]+", "", s)
+
+
+def _norm_key(s: str) -> str:
+    return re.sub(r"\s+", " ", _fold(s)).strip()
+
+
+def _parse_run(d: dict[str, Any]) -> TextRun:
+    return TextRun(
+        text=d["text"],
+        italic=bool(d.get("italic", False)),
+        bold=bool(d.get("bold", False)),
+        sup=bool(d.get("sup", False)),
+        footnote_ref=d.get("footnote_ref"),
+        href=d.get("href"),
+    )
+
+
+def _parse_block(d: dict[str, Any]) -> Block:
+    k = d["kind"]
+    if k == "heading":
+        return HeadingBlock(level=int(d["level"]), text=d["text"], id=d.get("id"))
+    if k == "paragraph":
+        return ParagraphBlock(runs=[_parse_run(r) for r in d["runs"]], role=d.get("role", "body"))
+    if k == "stanza":
+        return StanzaBlock(
+            lines=[
+                VerseLine(line_num=ln.get("line_num"), runs=[_parse_run(r) for r in ln["runs"]])
+                for ln in d["lines"]
+            ]
+        )
+    if k == "table":
+        return TableBlock(headers=list(d["headers"]), rows=[list(r) for r in d["rows"]])
+    if k == "figure":
+        return FigureBlock(src=d["src"], alt=d.get("alt", ""), caption=d.get("caption", ""))
+    raise ValueError(f"Unknown block kind: {k}")
+
+
+def save_ir(ir: BookIR, path: Path) -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(asdict(ir), ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def load_ir(path: Path) -> BookIR:
+    d = json.loads(Path(path).read_text(encoding="utf-8"))
+    meta_d = d["metadata"]
+    metadata = BookMetadata(
+        title=meta_d["title"],
+        author=meta_d.get("author", ""),
+        language=meta_d.get("language", "tr"),
+        identifier=meta_d.get("identifier", ""),
+        publisher=meta_d.get("publisher", ""),
+        translator=meta_d.get("translator", ""),
+        cover_image=meta_d.get("cover_image"),
+    )
+    toc = [
+        TocEntry(
+            title=t["title"],
+            level=int(t["level"]),
+            section_id=t["section_id"],
+            target_id=t.get("target_id"),
+            page_label=t.get("page_label", ""),
+        )
+        for t in d.get("toc", [])
+    ]
+    sections = [
+        Section(
+            id=s["id"],
+            title=s["title"],
+            subtitle=s.get("subtitle", ""),
+            level=int(s.get("level", 1)),
+            kind=s.get("kind", "chapter"),
+            blocks=[_parse_block(b) for b in s.get("blocks", [])],
+            footnotes=[
+                FootnoteDef(
+                    id=fn["id"],
+                    marker=fn["marker"],
+                    runs=[_parse_run(r) for r in fn["runs"]],
+                )
+                for fn in s.get("footnotes", [])
+            ],
+        )
+        for s in d.get("sections", [])
+    ]
+    return BookIR(
+        schema_version=int(d.get("schema_version", SCHEMA_VERSION)),
+        metadata=metadata,
+        toc=toc,
+        sections=sections,
+        figures=list(d.get("figures", [])),
+    )
+
+
+def _runs_to_md(runs: list[TextRun]) -> str:
+    parts: list[str] = []
+    for r in runs:
+        t = r.text
+        if r.footnote_ref:
+            parts.append(f"[^{r.footnote_ref}]")
+            continue
+        if r.sup:
+            t = f"<sup>{t}</sup>"
+        if r.bold and r.italic:
+            t = f"***{t}***"
+        elif r.bold:
+            t = f"**{t}**"
+        elif r.italic:
+            t = f"*{t}*"
+        if r.href:
+            t = f"[{t}]({r.href})"
+        parts.append(t)
+    return "".join(parts)
+
+
+def export_markdown(ir: BookIR) -> str:
+    """Export BookIR to clean human-readable Markdown for inspection."""
+    out: list[str] = [f"# {ir.metadata.title}", ""]
+    if ir.metadata.author:
+        out.append(f"*{ir.metadata.author}*")
+        out.append("")
+    for sec in ir.sections:
+        prefix = "#" * max(1, min(6, sec.level))
+        out.append(f"{prefix} {sec.title}")
+        if sec.subtitle:
+            out.append(f"*{sec.subtitle}*")
+        out.append("")
+        for blk in sec.blocks:
+            if isinstance(blk, HeadingBlock):
+                out.append(f"{'#' * max(1, min(6, blk.level))} {blk.text}")
+                out.append("")
+            elif isinstance(blk, ParagraphBlock):
+                txt = _runs_to_md(blk.runs).strip()
+                if txt:
+                    out.append(f"> {txt}" if blk.role == "quote" else txt)
+                    out.append("")
+            elif isinstance(blk, StanzaBlock):
+                for vl in blk.lines:
+                    num = f"{vl.line_num} " if vl.line_num is not None else ""
+                    out.append(f"{num}{_runs_to_md(vl.runs).rstrip()}  ")
+                out.append("")
+            elif isinstance(blk, TableBlock):
+                if blk.headers:
+                    out.append("| " + " | ".join(blk.headers) + " |")
+                    out.append("| " + " | ".join("---" for _ in blk.headers) + " |")
+                for row in blk.rows:
+                    out.append("| " + " | ".join(row) + " |")
+                out.append("")
+            elif isinstance(blk, FigureBlock):
+                out.append(f"![{blk.alt}]({blk.src})")
+                if blk.caption:
+                    out.append(f"*{blk.caption}*")
+                out.append("")
+        for fn in sec.footnotes:
+            out.append(f"[^{fn.id}]: {_runs_to_md(fn.runs).strip()}")
+        if sec.footnotes:
+            out.append("")
+    return "\n".join(out).rstrip() + "\n"
+
+
+def _parse_inline_md(text: str) -> list[TextRun]:
+    runs: list[TextRun] = []
+    pos = 0
+    for m in _INLINE_MD_RE.finditer(text):
+        if m.start() > pos:
+            runs.append(TextRun(text=text[pos : m.start()]))
+        tok = m.group(0)
+        if tok.startswith("**") and tok.endswith("**"):
+            runs.append(TextRun(text=tok[2:-2], bold=True))
+        elif tok.startswith("*") and tok.endswith("*"):
+            runs.append(TextRun(text=tok[1:-1], italic=True))
+        elif tok.startswith("<sup>") and tok.endswith("</sup>"):
+            runs.append(TextRun(text=tok[5:-6], sup=True))
+        elif tok.startswith("[^") and tok.endswith("]"):
+            runs.append(TextRun(text=m.group(2), sup=True))
+        pos = m.end()
+    if pos < len(text):
+        runs.append(TextRun(text=text[pos:]))
+    return [r for r in runs if r.text]
+
+
+def _word_sim(a: str, b: str) -> float:
+    fa, fb = _fold(a), _fold(b)
+    if not fa or not fb:
+        return 0.0
+    if fa == fb:
+        return 1.0
+    if fa in fb or fb in fa:
+        return 0.85
+    return SequenceMatcher(None, fa, fb).ratio()
+
+
+def _tokenize_ocr_verse(ocr_text: str, expected_counters: set[int]) -> list[tuple[str, bool]]:
+    """Flatten OCR verse text into (token, italic) pairs while stripping inline margin counters."""
+    cleaned = _HEADER_TAG_RE.sub("", ocr_text)
+    cleaned = _FOOTER_TAG_RE.sub("", cleaned)
+    tokens: list[tuple[str, bool]] = []
+    for raw_ln in cleaned.splitlines():
+        s = raw_ln.strip()
+        if not s or _BARE_PAGE_NUM_RE.match(s) or _MD_HEADING_RE.match(s):
+            continue
+        # Strip leading margin counter printed inside OCR stream
+        m = re.match(r"^(\d{1,4})\s+(.+)$", s)
+        if m and int(m.group(1)) in expected_counters:
+            s = m.group(2).strip()
+        for run in _parse_inline_md(s):
+            for w in run.text.split():
+                # Strip stray inline margin numbers matching page's known counters
+                if w.isdigit() and int(w) in expected_counters:
+                    continue
+                tokens.append((w, run.italic))
+    return tokens
+
+
+def _tokens_to_runs(toks: list[tuple[str, bool]]) -> list[TextRun]:
+    if not toks:
+        return []
+    runs: list[TextRun] = []
+    cur_words: list[str] = [toks[0][0]]
+    cur_it = toks[0][1]
+    for w, it in toks[1:]:
+        if it == cur_it:
+            cur_words.append(w)
+        else:
+            runs.append(TextRun(text=" ".join(cur_words) + " ", italic=cur_it))
+            cur_words = [w]
+            cur_it = it
+    runs.append(TextRun(text=" ".join(cur_words), italic=cur_it))
+    return runs
+
+
+def project_ocr_to_verse_lines(
+    ocr_text: str,
+    visual_lines: list[VisualLine] | tuple[VisualLine, ...],
+) -> list[StanzaBlock]:
+    """Align unwrapped OCR tokens monotonically onto PDF physical VisualLines via DP."""
+    vlines = [vl for vl in visual_lines if vl.text.strip()]
+    if not vlines:
+        return []
+    expected_counters = {vl.margin_counter for vl in vlines if vl.margin_counter is not None}
+    tokens = _tokenize_ocr_verse(ocr_text, expected_counters)
+    if not tokens:
+        return []
+
+    k_lines = len(vlines)
+    n_toks = len(tokens)
+    if k_lines == 1 or n_toks <= k_lines:
+        # Degenerate small input: 1 line or fewer tokens than lines
+        stanza_lines: list[VerseLine] = []
+        for idx, vl in enumerate(vlines):
+            if idx < n_toks:
+                seg = tokens[idx:] if idx == k_lines - 1 else [tokens[idx]]
+                stanza_lines.append(VerseLine(line_num=vl.margin_counter, runs=_tokens_to_runs(seg)))
+        return [StanzaBlock(lines=stanza_lines)] if stanza_lines else []
+
+    # Precompute folded token lengths and prefix sums
+    tok_lens = [len(w) for w, _ in tokens]
+    pref_len = [0] * (n_toks + 1)
+    for idx, ln_v in enumerate(tok_lens):
+        pref_len[idx + 1] = pref_len[idx] + ln_v + 1
+
+    v_words = [vl.text.split() for vl in vlines]
+    v_first = [ws[0] if ws else "" for ws in v_words]
+    v_last = [ws[-1] if ws else "" for ws in v_words]
+    v_nwords = [max(1, len(ws)) for ws in v_words]
+    v_clens = [max(4, len(vl.text.strip())) for vl in vlines]
+
+    # Monotone DP: dp[i][j] = min cost to align first i visual lines to first j OCR tokens
+    inf = 1e9
+    dp = [[inf] * (n_toks + 1) for _ in range(k_lines + 1)]
+    back = [[0] * (n_toks + 1) for _ in range(k_lines + 1)]
+    dp[0][0] = 0.0
+
+    for i in range(k_lines):
+        rem_lines = k_lines - i - 1
+        target_w = v_nwords[i]
+        target_c = v_clens[i]
+        f_ref = v_first[i]
+        l_ref = v_last[i]
+        max_span = max(target_w + 10, (n_toks // max(1, k_lines)) * 2 + 12)
+
+        for j0 in range(i, n_toks - rem_lines):
+            base = dp[i][j0]
+            if base >= inf * 0.5:
+                continue
+            first_pen = 1.0 - _word_sim(tokens[j0][0], f_ref)
+            hi = min(n_toks - rem_lines, j0 + max_span)
+            for j1 in range(j0 + 1, hi + 1):
+                seg_c = pref_len[j1] - pref_len[j0] - 1
+                len_pen = abs(seg_c - target_c) / float(target_c)
+                wc_pen = abs((j1 - j0) - target_w) / float(max(2, target_w))
+                last_pen = 1.0 - _word_sim(tokens[j1 - 1][0], l_ref)
+                cost = base + 2.5 * first_pen + 2.5 * last_pen + 1.4 * len_pen + 0.5 * wc_pen
+                if cost < dp[i + 1][j1]:
+                    dp[i + 1][j1] = cost
+                    back[i + 1][j1] = j0
+
+    # Backtrack optimal split points
+    splits: list[tuple[int, int]] = []
+    cur = n_toks
+    for i in range(k_lines, 0, -1):
+        prev = back[i][cur]
+        splits.append((prev, cur))
+        cur = prev
+    splits.reverse()
+
+    # Compute positive downward steps between consecutive lines (PDF Y increases upward)
+    steps = [vlines[i].bbox[1] - vlines[i + 1].bbox[1] for i in range(k_lines - 1)]
+    pos_steps = [s for s in steps if s > 2.0]
+    med_step = median(pos_steps) if pos_steps else 14.0
+
+    stanzas: list[StanzaBlock] = []
+    cur_lines: list[VerseLine] = []
+    for i, (j0, j1) in enumerate(splits):
+        vl = vlines[i]
+        cur_lines.append(VerseLine(line_num=vl.margin_counter, runs=_tokens_to_runs(tokens[j0:j1])))
+        if i + 1 < k_lines and steps[i] > med_step * 1.35:
+            stanzas.append(StanzaBlock(lines=cur_lines))
+            cur_lines = []
+    if cur_lines:
+        stanzas.append(StanzaBlock(lines=cur_lines))
+    return stanzas
+
+
+def _insert_callout_in_runs(
+    runs: list[TextRun], target_word: str, fn: FootnoteDef
+) -> list[TextRun] | None:
+    """Insert a superscript footnote_ref run right after the best matching target_word."""
+    tf = _fold(target_word)
+    if not tf:
+        return None
+    best_ri = -1
+    best_end = -1
+    best_score = 0.0
+    for ri, r in enumerate(runs):
+        if r.footnote_ref:
+            continue
+        for m in re.finditer(r"[A-Za-zÇĞİÖŞÜçğıöşü0-9'’]+", r.text):
+            sc = _word_sim(m.group(0), target_word)
+            if sc > best_score:
+                best_score = sc
+                best_ri = ri
+                best_end = m.end()
+    if best_ri < 0 or best_score < 0.72:
+        return None
+
+    r = runs[best_ri]
+    before = r.text[:best_end]
+    after = r.text[best_end:]
+    new_runs = list(runs[:best_ri])
+    if before:
+        new_runs.append(TextRun(text=before, italic=r.italic, bold=r.bold, sup=r.sup, href=r.href))
+    new_runs.append(TextRun(text=fn.marker, sup=True, footnote_ref=fn.id))
+    if after:
+        new_runs.append(TextRun(text=after, italic=r.italic, bold=r.bold, sup=r.sup, href=r.href))
+    new_runs.extend(runs[best_ri + 1 :])
+    return new_runs
+
+
+def recover_footnote_callouts(
+    blocks: list[Block],
+    footnotes: list[FootnoteDef],
+    sup_anchors: list[SupAnchor] | tuple[SupAnchor, ...],
+) -> list[Block]:
+    """Link inline footnote callouts and recover OCR-omitted callouts via PDF sup_anchors."""
+    if not footnotes:
+        return blocks
+
+    fn_by_marker: dict[str, list[FootnoteDef]] = {}
+    for fn in footnotes:
+        fn_by_marker.setdefault(fn.marker, []).append(fn)
+
+    linked: set[str] = set()
+    used_idx: dict[str, int] = {}
+
+    def _claim(marker: str) -> FootnoteDef | None:
+        cands = fn_by_marker.get(marker, [])
+        i = used_idx.get(marker, 0)
+        if i < len(cands):
+            used_idx[marker] = i + 1
+            linked.add(cands[i].id)
+            return cands[i]
+        return None
+
+    # Pass 1: link explicit superscript/marker runs already present in blocks
+    def _link_runs(runs: list[TextRun]) -> list[TextRun]:
+        out: list[TextRun] = []
+        for r in runs:
+            if r.footnote_ref:
+                linked.add(r.footnote_ref)
+                out.append(r)
+                continue
+            mk = r.text.strip()
+            if r.sup and mk in fn_by_marker:
+                fn = _claim(mk)
+                if fn:
+                    out.append(TextRun(text=fn.marker, sup=True, footnote_ref=fn.id))
+                    continue
+            # Also handle inline '*' or '†' attached to words when '*' is a footnote marker
+            if not r.sup and "*" in fn_by_marker and "*" in r.text:
+                parts = r.text.split("*")
+                for pi, part in enumerate(parts):
+                    if part:
+                        out.append(TextRun(text=part, italic=r.italic, bold=r.bold, href=r.href))
+                    if pi + 1 < len(parts):
+                        fn = _claim("*")
+                        if fn:
+                            out.append(TextRun(text="*", sup=True, footnote_ref=fn.id))
+                        else:
+                            out.append(TextRun(text="*", italic=r.italic, bold=r.bold, href=r.href))
+                continue
+            out.append(r)
+        return out
+
+    for blk in blocks:
+        if isinstance(blk, ParagraphBlock):
+            blk.runs = _link_runs(blk.runs)
+        elif isinstance(blk, StanzaBlock):
+            for vl in blk.lines:
+                vl.runs = _link_runs(vl.runs)
+
+    # Pass 2: recover OCR-omitted callouts using PDF charbox SupAnchors
+    unlinked = [fn for fn in footnotes if fn.id not in linked]
+    remaining_anchors = list(sup_anchors)
+    for fn in list(unlinked):
+        anc_idx = next(
+            (i for i, a in enumerate(remaining_anchors) if a.marker == fn.marker),
+            0 if len(remaining_anchors) == 1 and len(unlinked) == 1 else -1,
+        )
+        if anc_idx < 0:
+            continue
+        anc = remaining_anchors.pop(anc_idx)
+        inserted = False
+        for blk in blocks:
+            if isinstance(blk, ParagraphBlock):
+                res = _insert_callout_in_runs(blk.runs, anc.prev_word, fn)
+                if res is not None:
+                    blk.runs = res
+                    linked.add(fn.id)
+                    inserted = True
+                    break
+            elif isinstance(blk, StanzaBlock):
+                for vl in blk.lines:
+                    res = _insert_callout_in_runs(vl.runs, anc.prev_word, fn)
+                    if res is not None:
+                        vl.runs = res
+                        linked.add(fn.id)
+                        inserted = True
+                        break
+                if inserted:
+                    break
+
+    # Pass 3: defensive fallback when both OCR and PDF charbox dropped a tiny '*' callout
+    for fn in footnotes:
+        if fn.id in linked:
+            continue
+        fn_words = [
+            w for w in re.findall(r"[A-Za-zÇĞİÖŞÜçğıöşü]{5,}", "".join(r.text for r in fn.runs))
+            if w[0].isupper()
+        ]
+        placed = False
+        for kw in fn_words[:3]:
+            for blk in blocks:
+                if isinstance(blk, ParagraphBlock):
+                    res = _insert_callout_in_runs(blk.runs, kw, fn)
+                    if res is not None:
+                        blk.runs = res
+                        linked.add(fn.id)
+                        placed = True
+                        break
+            if placed:
+                break
+        if not placed:
+            for blk in reversed(blocks):
+                if isinstance(blk, ParagraphBlock) and blk.runs:
+                    blk.runs.append(TextRun(text=fn.marker, sup=True, footnote_ref=fn.id))
+                    linked.add(fn.id)
+                    break
+                if isinstance(blk, StanzaBlock) and blk.lines:
+                    blk.lines[-1].runs.append(TextRun(text=fn.marker, sup=True, footnote_ref=fn.id))
+                    linked.add(fn.id)
+                    break
+    return blocks
+
+
+def _strip_running_header(text: str, running_keys: set[str]) -> bool:
+    nk = _norm_key(text)
+    if not nk:
+        return True
+    if _BARE_PAGE_NUM_RE.match(text):
+        return True
+    return nk in running_keys
+
+
+def _split_ocr_body_and_footnotes(
+    ocr_text: str, running_keys: set[str], has_fn_rule: bool
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Partition an OCR page into clean body lines and (marker, text) footnotes."""
+    txt = _HEADER_TAG_RE.sub("", ocr_text)
+    txt = _FOOTER_TAG_RE.sub("", txt)
+    raw_lines = txt.splitlines()
+    body: list[str] = []
+    footnotes: list[tuple[str, str]] = []
+
+    in_fn = False
+    for ln in raw_lines:
+        s = ln.strip()
+        if not s:
+            if not in_fn:
+                body.append("")
+            continue
+        if _strip_running_header(s, running_keys):
+            continue
+        if re.match(r"^[-_*]{3,}$", s):
+            in_fn = True
+            continue
+        m = _FOOTNOTE_LINE_RE.match(s)
+        if m and (in_fn or (has_fn_rule and len(body) >= 4)):
+            mk = m.group(1) or m.group(2)
+            fn_body = m.group(3).strip()
+            # Avoid mistaking numbered headings or short list items early on page
+            if mk in ("*", "†", "‡", "§") or in_fn or len(fn_body) >= 18:
+                in_fn = True
+                footnotes.append((mk, fn_body))
+                continue
+        if in_fn and footnotes:
+            prev_mk, prev_txt = footnotes[-1]
+            footnotes[-1] = (prev_mk, f"{prev_txt} {s}".strip())
+        else:
+            body.append(s)
+    return body, footnotes
+
+
+def _parse_html_table(html_str: str) -> TableBlock | None:
+    headers: list[str] = []
+    rows: list[list[str]] = []
+    for tr_m in _HTML_TR_RE.finditer(html_str):
+        cells = [
+            re.sub(r"\s+", " ", _HTML_TAG_STRIP_RE.sub("", c_m.group(2))).strip()
+            for c_m in _HTML_CELL_RE.finditer(tr_m.group(1))
+        ]
+        if not cells:
+            continue
+        is_hdr = bool(re.search(r"<th\b", tr_m.group(1), re.IGNORECASE)) and not headers and not rows
+        if is_hdr:
+            headers = cells
+        else:
+            rows.append(cells)
+    if not headers and not rows:
+        return None
+    return TableBlock(headers=headers, rows=rows)
+
+
+def _parse_markdown_blocks(lines: list[str]) -> list[Block]:
+    """Convert non-verse Markdown (including HTML <table>) lines into IR blocks."""
+    blocks: list[Block] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        s = lines[i].strip()
+        if not s:
+            i += 1
+            continue
+        # HTML <table>...</table> block emitted by MoganOCR-TR
+        if re.match(r"^<table\b", s, re.IGNORECASE):
+            tbl_parts = [s]
+            i += 1
+            while i < n and "</table>" not in tbl_parts[-1].lower():
+                tbl_parts.append(lines[i].strip())
+                i += 1
+            tbl = _parse_html_table("\n".join(tbl_parts))
+            if tbl is not None:
+                blocks.append(tbl)
+            continue
+        hm = _MD_HEADING_RE.match(s)
+        if hm:
+            blocks.append(HeadingBlock(level=min(3, len(hm.group(1))), text=hm.group(2).strip()))
+            i += 1
+            continue
+        # Markdown pipe table
+        if "|" in s and i + 1 < n and _MD_TABLE_SEP_RE.match(lines[i + 1]):
+            headers = [c.strip() for c in s.strip("|").split("|")]
+            rows: list[list[str]] = []
+            i += 2
+            while i < n and "|" in lines[i] and lines[i].strip():
+                rows.append([c.strip() for c in lines[i].strip().strip("|").split("|")])
+                i += 1
+            blocks.append(TableBlock(headers=headers, rows=rows))
+            continue
+        # Paragraph accumulation until blank line / heading / table
+        para_parts: list[str] = []
+        while i < n:
+            cur = lines[i].strip()
+            if not cur or _MD_HEADING_RE.match(cur) or re.match(r"^<table\b", cur, re.IGNORECASE):
+                break
+            if "|" in cur and i + 1 < n and _MD_TABLE_SEP_RE.match(lines[i + 1]):
+                break
+            para_parts.append(cur)
+            i += 1
+        joined = " ".join(para_parts).strip()
+        if joined:
+            role = "quote" if joined.startswith(">") else "body"
+            if role == "quote":
+                joined = re.sub(r"^>\s*", "", joined)
+            runs = _parse_inline_md(joined)
+            if runs and all(r.italic for r in runs if r.text.strip()) and len(joined) < 160:
+                role = "subtext"
+            blocks.append(ParagraphBlock(runs=runs, role=role))
+    return blocks
+
+
+def _spans_to_runs(line: VisualLine) -> list[TextRun]:
+    runs: list[TextRun] = []
+    for sp in line.spans:
+        txt = sp.text.replace("\x02", "").replace("\u00ad", "")
+        if not txt:
+            continue
+        if (
+            runs
+            and runs[-1].italic == sp.italic
+            and runs[-1].bold == sp.bold
+            and runs[-1].sup == sp.sup
+        ):
+            runs[-1].text += txt
+        else:
+            runs.append(TextRun(text=txt, italic=sp.italic, bold=sp.bold, sup=sp.sup))
+    return runs
+
+
+def _dehyphenate_join(prev_runs: list[TextRun], next_runs: list[TextRun]) -> list[TextRun]:
+    if not prev_runs:
+        return list(next_runs)
+    if not next_runs:
+        return list(prev_runs)
+    out = [TextRun(**asdict(r)) for r in prev_runs]
+    last = out[-1]
+    m = _TRAILING_HYPHEN_RE.search(last.text)
+    if m:
+        last.text = last.text[: m.start() + 1]
+    elif not last.text.endswith(" "):
+        last.text += " "
+    for r in next_runs:
+        if (
+            out
+            and out[-1].italic == r.italic
+            and out[-1].bold == r.bold
+            and out[-1].sup == r.sup
+            and out[-1].footnote_ref == r.footnote_ref
+            and out[-1].href == r.href
+        ):
+            out[-1].text += r.text
+        else:
+            out.append(TextRun(**asdict(r)))
+    return out
+
+
+def _line_height(vl: VisualLine) -> float:
+    return max(1.0, vl.bbox[3] - vl.bbox[1])
+
+
+def _extract_clean_digital_page(
+    pg: PageGeom, running_keys: set[str]
+) -> tuple[list[Block], list[tuple[str, list[TextRun]]]]:
+    """Build blocks and footnotes directly from clean_digital PageGeom."""
+    body_lines: list[VisualLine] = []
+    fn_lines: list[VisualLine] = []
+    for vl in pg.lines:
+        txt = vl.text.strip()
+        if not txt or _strip_running_header(txt, running_keys):
+            continue
+        # PDF Y increases upward: lines below footnote_rule_y have smaller Y
+        if pg.footnote_rule_y > 0 and vl.bbox[3] <= pg.footnote_rule_y + 2.0:
+            fn_lines.append(vl)
+        else:
+            body_lines.append(vl)
+
+    # Parse footnotes below rule
+    footnotes: list[tuple[str, list[TextRun]]] = []
+    for fl in fn_lines:
+        runs = _spans_to_runs(fl)
+        if not runs:
+            continue
+        first_txt = runs[0].text.lstrip()
+        m = _FOOTNOTE_LINE_RE.match(first_txt)
+        if m:
+            mk = m.group(1) or m.group(2)
+            rest = m.group(3)
+            new_runs = [TextRun(text=rest, italic=runs[0].italic, bold=runs[0].bold)] + runs[1:]
+            footnotes.append((mk, new_runs))
+        elif re.match(r"^(?:\d{1,3}[.)]?|[*†‡§])$", first_txt.strip()) and len(runs) > 1:
+            mk = first_txt.strip().rstrip(".)")
+            footnotes.append((mk, runs[1:]))
+        elif footnotes:
+            mk, prev_runs = footnotes[-1]
+            footnotes[-1] = (mk, _dehyphenate_join(prev_runs, runs))
+        else:
+            footnotes.append(("", runs))  # Continuation from previous page
+
+    blocks: list[Block] = []
+    if not body_lines:
+        return blocks, footnotes
+
+    sizes = [_line_height(vl) for vl in body_lines]
+    med_fs = median(sizes) if sizes else 10.0
+
+    # Verse page: preserve every individual line & stanza gap (PDF Y increases upward)
+    if pg.is_verse_page:
+        steps = [body_lines[i].bbox[1] - body_lines[i + 1].bbox[1] for i in range(len(body_lines) - 1)]
+        pos_steps = [s for s in steps if s > 2.0]
+        med_step = median(pos_steps) if pos_steps else med_fs * 1.3
+        cur_stanza: list[VerseLine] = []
+        for idx, vl in enumerate(body_lines):
+            if _line_height(vl) >= med_fs * 1.25 and vl.margin_counter is None:
+                if cur_stanza:
+                    blocks.append(StanzaBlock(lines=cur_stanza))
+                    cur_stanza = []
+                blocks.append(HeadingBlock(level=2, text=vl.text.strip()))
+                continue
+            cur_stanza.append(VerseLine(line_num=vl.margin_counter, runs=_spans_to_runs(vl)))
+            if idx + 1 < len(body_lines) and steps[idx] > med_step * 1.35:
+                blocks.append(StanzaBlock(lines=cur_stanza))
+                cur_stanza = []
+        if cur_stanza:
+            blocks.append(StanzaBlock(lines=cur_stanza))
+        return blocks, footnotes
+
+    # Prose page: detect headings, paragraph indents, and vertical gaps
+    xs = [vl.bbox[0] for vl in body_lines]
+    left_margin = min(xs) if xs else 0.0
+    steps = [body_lines[i].bbox[1] - body_lines[i + 1].bbox[1] for i in range(len(body_lines) - 1)]
+    pos_steps = [s for s in steps if s > 2.0]
+    med_step = median(pos_steps) if pos_steps else med_fs * 1.3
+
+    cur_runs: list[TextRun] = []
+    for idx, vl in enumerate(body_lines):
+        if _line_height(vl) >= med_fs * 1.22:
+            if cur_runs:
+                blocks.append(ParagraphBlock(runs=cur_runs))
+                cur_runs = []
+            lvl = 1 if _line_height(vl) >= med_fs * 1.45 else 2
+            blocks.append(HeadingBlock(level=lvl, text=vl.text.strip()))
+            continue
+        is_indent = vl.bbox[0] > left_margin + med_fs * 0.9
+        prev_gap = steps[idx - 1] if idx > 0 else 0.0
+        new_para = cur_runs and (is_indent or prev_gap > med_step * 1.35)
+        if new_para:
+            blocks.append(ParagraphBlock(runs=cur_runs))
+            cur_runs = []
+        cur_runs = _dehyphenate_join(cur_runs, _spans_to_runs(vl))
+    if cur_runs:
+        blocks.append(ParagraphBlock(runs=cur_runs))
+    return blocks, footnotes
+
+
+def _extract_ocr_page(
+    pg: PageGeom, ocr_text: str, running_keys: set[str]
+) -> tuple[list[Block], list[tuple[str, list[TextRun]]]]:
+    """Combine MoganOCR-TR page text with PageGeom 2D layout."""
+    body_lines, raw_fns = _split_ocr_body_and_footnotes(
+        ocr_text, running_keys, has_fn_rule=pg.footnote_rule_y > 0
+    )
+    footnotes = [(mk, _parse_inline_md(txt)) for mk, txt in raw_fns]
+
+    if pg.is_verse_page:
+        # Keep non-heading, non-footnote, non-header visual lines for projection
+        geom_body = [
+            vl for vl in pg.lines
+            if vl.text.strip()
+            and not _strip_running_header(vl.text.strip(), running_keys)
+            and (pg.footnote_rule_y <= 0 or vl.bbox[3] > pg.footnote_rule_y + 2.0)
+        ]
+        # Preserve leading headings emitted by OCR (markdown '#' or short heading matching top geom line)
+        blocks: list[Block] = []
+        verse_md_lines: list[str] = []
+        med_fs = median([_line_height(vl) for vl in geom_body] or [10.0])
+        top_geom_heading = (
+            geom_body[0].text.strip()
+            if geom_body and geom_body[0].margin_counter is None and (
+                _line_height(geom_body[0]) >= med_fs * 1.15 or len(geom_body[0].text.strip()) <= 30
+            )
+            else ""
+        )
+        for ln in body_lines:
+            s = ln.strip()
+            hm = _MD_HEADING_RE.match(s)
+            if hm:
+                blocks.append(HeadingBlock(level=min(3, len(hm.group(1))), text=hm.group(2).strip()))
+            elif not verse_md_lines and s and top_geom_heading and _word_sim(s, top_geom_heading) >= 0.72:
+                blocks.append(HeadingBlock(level=2, text=s))
+            else:
+                verse_md_lines.append(ln)
+        # Drop geom lines corresponding to headings at the top of the page
+        if blocks and geom_body:
+            heading_norms = {_norm_key(b.text) for b in blocks if isinstance(b, HeadingBlock)}
+            geom_body = [
+                vl for vl in geom_body
+                if vl.margin_counter is not None
+                or (_line_height(vl) < med_fs * 1.25 and _norm_key(vl.text) not in heading_norms)
+            ]
+        stanzas = project_ocr_to_verse_lines("\n".join(verse_md_lines), geom_body)
+        blocks.extend(stanzas)
+        return blocks, footnotes
+
+    blocks = _parse_markdown_blocks(body_lines)
+    return blocks, footnotes
+
+
+def _render_figure_crop(
+    pdf_path: Path, page_idx: int, bbox: tuple[float, float, float, float], out_path: Path, dpi: int = 150
+) -> bool:
+    """Render a figure bbox crop from PDF and reject tiny or nearly blank crops."""
+    pdf = pdfium.PdfDocument(str(pdf_path))
+    try:
+        page = pdf[page_idx]
+        w_pt, h_pt = float(page.get_width()), float(page.get_height())
+        scale = dpi / 72.0
+        bmp = page.render(scale=scale)
+        img = bmp.to_pil()
+        x0 = max(0, int(bbox[0] * scale))
+        y0 = max(0, int((h_pt - bbox[3]) * scale))
+        x1 = min(img.width, int(bbox[2] * scale))
+        y1 = min(img.height, int((h_pt - bbox[1]) * scale))
+        if (x1 - x0) < 200 or (y1 - y0) < 200 or (x1 - x0) * (y1 - y0) < 100_000:
+            return False
+        crop = img.crop((x0, y0, x1, y1))
+        # Reject near-blank crops (low pixel variance)
+        gray = crop.convert("L")
+        ext = gray.getextrema()
+        if ext[1] - ext[0] < 20:
+            return False
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        crop.save(out_path, format="PNG")
+        return True
+    finally:
+        bmp = page = None  # type: ignore[assignment]
+        pdf.close()
+        gc.collect()
+
+
+def _parse_toc_entries_from_blocks(blocks: list[Block]) -> list[tuple[str, str]]:
+    """Extract (title, page_label) pairs from TOC section blocks."""
+    rows: list[tuple[str, str]] = []
+    for blk in blocks:
+        if isinstance(blk, TableBlock):
+            for r in blk.rows:
+                if len(r) >= 2 and r[0].strip():
+                    rows.append((r[0].strip(), r[-1].strip()))
+        elif isinstance(blk, ParagraphBlock):
+            txt = "".join(r.text for r in blk.runs).strip()
+            for ln in txt.splitlines():
+                s = ln.strip()
+                if not s:
+                    continue
+                m = _TOC_PAGE_NUM_RE.match(s) or _TOC_SPACE_NUM_RE.match(s)
+                if m and len(m.group(1).strip()) >= 2:
+                    rows.append((m.group(1).strip(), m.group(2).strip()))
+    return rows
+
+
+def _should_merge_prose(prev_blk: ParagraphBlock, next_blk: ParagraphBlock) -> bool:
+    if prev_blk.role != "body" or next_blk.role != "body":
+        return False
+    prev_txt = "".join(r.text for r in prev_blk.runs).rstrip()
+    next_txt = "".join(r.text for r in next_blk.runs).lstrip()
+    if not prev_txt or not next_txt:
+        return False
+    if _SENTENCE_END_RE.search(prev_txt):
+        return False
+    return next_txt[0].islower() or prev_txt.endswith("-")
+
+
+def assemble_book_ir(
+    pdf_path: Path,
+    work_dir: Path,
+    *,
+    page_indices: list[int] | None = None,
+    ocr_texts: dict[int, str] | None = None,
+    profile: BookLayoutProfile | None = None,
+    geoms: dict[int, PageGeom] | None = None,
+    title: str | None = None,
+    author: str | None = None,
+    language: str = "tr",
+) -> BookIR:
+    """Assemble a complete BookIR from PageGeom + either clean_digital or MoganOCR-TR outputs."""
+    pdf_path = Path(pdf_path)
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    if profile is None:
+        profile = extract_book_layout(pdf_path)
+    if geoms is None:
+        geoms = extract_page_geoms(pdf_path, page_indices=page_indices, profile=profile)
+
+    ordered_pages = sorted(geoms.keys())
+    running_keys = {_norm_key(k) for k in profile.running_header_keys if k}
+
+    # Detect cover image on page 0 if it is an image-only page
+    cover_image: str | None = None
+    figures: list[str] = []
+    img_dir = work_dir / "images"
+    if 0 in geoms and not geoms[0].lines:
+        cover_path = img_dir / "cover.png"
+        if _render_figure_crop(pdf_path, 0, (0.0, 0.0, geoms[0].width, geoms[0].height), cover_path):
+            cover_image = "images/cover.png"
+            figures.append(cover_image)
+
+    # Map chapter openings and part dividers for section boundaries
+    openings_by_page: dict[int, tuple[str, int, str]] = {}
+    for p in profile.part_divider_pages:
+        openings_by_page[p] = (f"Bölüm {p}", 1, "part")
+    for op in profile.chapter_openings:
+        title_s = (" ".join(op.heading_lines) or f"Bölüm {op.page_index}").strip()
+        openings_by_page[op.page_index] = (
+            title_s,
+            1 if op.page_index in profile.part_divider_pages else 2,
+            "chapter",
+        )
+
+    toc_page_set = set(profile.toc_pages)
+    sections: list[Section] = []
+    toc_raw_rows: list[tuple[str, str]] = []
+    cur_sec: Section | None = None
+    sec_counter = 0
+
+    def _start_section(sec_title: str, level: int, kind: str) -> Section:
+        nonlocal sec_counter, cur_sec
+        sec_counter += 1
+        sid = f"sec-{sec_counter:03d}"
+        cur_sec = Section(id=sid, title=sec_title, level=level, kind=kind)
+        sections.append(cur_sec)
+        return cur_sec
+
+    for p_idx in ordered_pages:
+        if p_idx == 0 and cover_image:
+            continue
+        pg = geoms[p_idx]
+        if ocr_texts is not None and p_idx in ocr_texts:
+            page_blocks, page_raw_fns = _extract_ocr_page(pg, ocr_texts[p_idx], running_keys)
+        else:
+            page_blocks, page_raw_fns = _extract_clean_digital_page(pg, running_keys)
+
+        # Render surviving non-decorative figures on this page
+        for fi, fbox in enumerate(pg.figures):
+            fname = f"p{p_idx:04d}_fig{fi}.png"
+            if _render_figure_crop(pdf_path, p_idx, fbox.bbox, img_dir / fname):
+                rel = f"images/{fname}"
+                figures.append(rel)
+                page_blocks.append(FigureBlock(src=rel, alt=f"Şekil {len(figures)}"))
+
+        if not page_blocks and not page_raw_fns:
+            continue
+
+        # Decide section boundary
+        if p_idx in toc_page_set:
+            if cur_sec is None or cur_sec.kind != "toc":
+                _start_section("İçindekiler", 1, "toc")
+            toc_raw_rows.extend(_parse_toc_entries_from_blocks(page_blocks))
+        elif p_idx in openings_by_page:
+            op_title, op_lvl, op_kind = openings_by_page[p_idx]
+            # Prefer clean OCR heading on that page if present
+            if page_blocks and isinstance(page_blocks[0], HeadingBlock):
+                op_title = page_blocks[0].text.strip() or op_title
+                page_blocks = page_blocks[1:]
+            _start_section(op_title, op_lvl, op_kind)
+        elif cur_sec is None:
+            first_title = pdf_path.stem
+            if page_blocks and isinstance(page_blocks[0], HeadingBlock):
+                first_title = page_blocks[0].text.strip() or first_title
+                page_blocks = page_blocks[1:]
+            kind = "frontmatter" if p_idx <= profile.imprint_end_page else "chapter"
+            _start_section(first_title, 1, kind)
+        elif cur_sec.kind == "toc":
+            # Left TOC pages -> start body/frontmatter section
+            nxt_title = "Giriş"
+            if page_blocks and isinstance(page_blocks[0], HeadingBlock):
+                nxt_title = page_blocks[0].text.strip() or nxt_title
+                page_blocks = page_blocks[1:]
+            _start_section(nxt_title, 1, "chapter")
+
+        assert cur_sec is not None
+
+        # Assign chapter-scoped sequential footnote IDs and handle cross-page continuations
+        page_fn_defs: list[FootnoteDef] = []
+        for mk, fn_runs in page_raw_fns:
+            if not mk and cur_sec.footnotes:
+                cur_sec.footnotes[-1].runs = _dehyphenate_join(cur_sec.footnotes[-1].runs, fn_runs)
+                continue
+            fn_num = len(cur_sec.footnotes) + 1
+            fn_id = f"fn-{sec_counter}-{fn_num}"
+            fdef = FootnoteDef(id=fn_id, marker=mk or str(fn_num), runs=fn_runs)
+            cur_sec.footnotes.append(fdef)
+            page_fn_defs.append(fdef)
+
+        # Link footnote callouts (explicit + SupAnchor fallback)
+        if page_fn_defs:
+            page_blocks = recover_footnote_callouts(page_blocks, page_fn_defs, pg.sup_anchors)
+
+        # Rejoin prose paragraphs split across page turns (NEVER merge StanzaBlock)
+        if (
+            cur_sec.blocks
+            and page_blocks
+            and isinstance(cur_sec.blocks[-1], ParagraphBlock)
+            and isinstance(page_blocks[0], ParagraphBlock)
+            and _should_merge_prose(cur_sec.blocks[-1], page_blocks[0])
+        ):
+            cur_sec.blocks[-1].runs = _dehyphenate_join(cur_sec.blocks[-1].runs, page_blocks[0].runs)
+            page_blocks = page_blocks[1:]
+
+        cur_sec.blocks.extend(page_blocks)
+
+    # Build clickable BookIR.toc aligned 1-to-1 to real section IDs
+    toc_entries: list[TocEntry] = []
+    sec_by_norm = {_norm_key(s.title): s for s in sections if s.kind != "toc"}
+    used_sec_ids: set[str] = set()
+    if toc_raw_rows:
+        for raw_title, page_lbl in toc_raw_rows:
+            nk = _norm_key(raw_title)
+            matched = sec_by_norm.get(nk)
+            if matched is not None and matched.id in used_sec_ids:
+                matched = None
+            if matched is None:
+                best_sc, best_s = 0.0, None
+                for s in sections:
+                    if s.kind == "toc" or s.id in used_sec_ids:
+                        continue
+                    sc = _word_sim(raw_title, s.title)
+                    if sc > best_sc:
+                        best_sc, best_s = sc, s
+                if best_s is not None and best_sc >= 0.80:
+                    matched = best_s
+            if matched is not None:
+                used_sec_ids.add(matched.id)
+                toc_entries.append(
+                    TocEntry(
+                        title=raw_title,
+                        level=matched.level,
+                        section_id=matched.id,
+                        page_label=page_lbl,
+                    )
+                )
+    if not toc_entries:
+        for s in sections:
+            if s.kind == "toc":
+                continue
+            toc_entries.append(TocEntry(title=s.title, level=s.level, section_id=s.id))
+
+    book_title = (title or pdf_path.stem).strip()
+    metadata = BookMetadata(
+        title=book_title,
+        author=(author or "").strip(),
+        language=language,
+        cover_image=cover_image,
+    )
+    return BookIR(
+        schema_version=SCHEMA_VERSION,
+        metadata=metadata,
+        toc=toc_entries,
+        sections=sections,
+        figures=figures,
+    )
+# @end PDF-IR-MODEL

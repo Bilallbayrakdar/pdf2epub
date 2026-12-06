@@ -1,0 +1,334 @@
+"""Package BookIR spines into verified EPUB 3 + EPUB 2 archives."""
+from __future__ import annotations
+
+import io
+import os
+import posixpath
+import uuid
+import xml.etree.ElementTree as ET
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from xml.sax.saxutils import escape, quoteattr
+
+from PIL import Image
+
+from modules.book_ir import BookIR, TocEntry
+from modules.epub_profiles import EpubProfile, get_profile
+from modules.epub_render import RenderedSpine, _safe_id, _sec_filename, render_book_spines
+from modules.ir_verify import verify_book_ir
+from modules.xhtml_gate import ensure_xhtml, ensure_xml
+
+# @start EPUB-PACK
+_CONTAINER_XML = """\
+<?xml version="1.0" encoding="utf-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>
+"""
+
+
+def _media_type(rel_path: str) -> str:
+    ext = Path(rel_path).suffix.lower()
+    return {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".gif": "image/gif",
+        ".svg": "image/svg+xml",
+        ".webp": "image/webp",
+    }.get(ext, "application/octet-stream")
+
+
+def _prepare_image_bytes(img_path: Path, max_width: int | None) -> bytes:
+    raw = img_path.read_bytes()
+    if max_width is None or img_path.suffix.lower() == ".svg":
+        return raw
+    with Image.open(io.BytesIO(raw)) as im:
+        if im.width <= max_width:
+            return raw
+        new_h = max(1, int(round(im.height * (max_width / float(im.width)))))
+        resized = im.resize((max_width, new_h), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        fmt = "JPEG" if img_path.suffix.lower() in (".jpg", ".jpeg") else "PNG"
+        if fmt == "JPEG" and resized.mode not in ("RGB", "L"):
+            resized = resized.convert("RGB")
+        resized.save(buf, format=fmt, optimize=True)
+        return buf.getvalue()
+
+
+def _toc_tree_entries(ir: BookIR, spines: list[RenderedSpine]) -> list[tuple[str, str, int]]:
+    """Return ordered (title, href, level) entries for nav.xhtml and toc.ncx."""
+    if ir.toc:
+        out: list[tuple[str, str, int]] = []
+        for entry in ir.toc:
+            href = _sec_filename(entry.section_id)
+            if entry.target_id:
+                href += f"#{_safe_id(entry.target_id, 't')}"
+            out.append((entry.title, href, max(1, entry.level)))
+        return out
+    return [(sp.title, sp.filename, max(1, sp.level)) for sp in spines if sp.id != "cover"]
+
+
+def _build_nav_xhtml(ir: BookIR, entries: list[tuple[str, str, int]]) -> str:
+    lang = quoteattr(ir.metadata.language or "tr")
+    lines: list[str] = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        "<!DOCTYPE html>",
+        f'<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang={lang} lang={lang}>',
+        "<head>",
+        '  <meta charset="utf-8"/>',
+        f"  <title>{escape(ir.metadata.title)}</title>",
+        '  <link rel="stylesheet" type="text/css" href="style.css"/>',
+        "</head>",
+        "<body>",
+        '  <nav epub:type="toc" id="toc">',
+        "    <h1>İçindekiler</h1>",
+        "    <ol>",
+    ]
+    # Nest level-2/3 entries cleanly under preceding level-1 item
+    i = 0
+    n = len(entries)
+    while i < n:
+        title, href, lvl = entries[i]
+        children: list[tuple[str, str, int]] = []
+        j = i + 1
+        while j < n and entries[j][2] > lvl:
+            children.append(entries[j])
+            j += 1
+        if children:
+            lines.append(f'      <li><a href={quoteattr(href)}>{escape(title)}</a>')
+            lines.append("        <ol>")
+            for ct, ch, _ in children:
+                lines.append(f'          <li><a href={quoteattr(ch)}>{escape(ct)}</a></li>')
+            lines.append("        </ol>")
+            lines.append("      </li>")
+        else:
+            lines.append(f'      <li><a href={quoteattr(href)}>{escape(title)}</a></li>')
+        i = j
+    lines.extend(["    </ol>", "  </nav>", "</body>", "</html>", ""])
+    return "\n".join(lines)
+
+
+def _build_toc_ncx(uid: str, title: str, entries: list[tuple[str, str, int]]) -> str:
+    lines: list[str] = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">',
+        "  <head>",
+        f'    <meta name="dtb:uid" content={quoteattr(uid)}/>',
+        '    <meta name="dtb:depth" content="2"/>',
+        '    <meta name="dtb:totalPageCount" content="0"/>',
+        '    <meta name="dtb:maxPageNumber" content="0"/>',
+        "  </head>",
+        f"  <docTitle><text>{escape(title)}</text></docTitle>",
+        "  <navMap>",
+    ]
+    order = 0
+    i = 0
+    n = len(entries)
+    while i < n:
+        etitle, href, lvl = entries[i]
+        order += 1
+        children: list[tuple[str, str, int]] = []
+        j = i + 1
+        while j < n and entries[j][2] > lvl:
+            children.append(entries[j])
+            j += 1
+        lines.append(f'    <navPoint id="np-{order}" playOrder="{order}">')
+        lines.append(f"      <navLabel><text>{escape(etitle)}</text></navLabel>")
+        lines.append(f"      <content src={quoteattr(href)}/>")
+        for ct, ch, _ in children:
+            order += 1
+            lines.append(f'      <navPoint id="np-{order}" playOrder="{order}">')
+            lines.append(f"        <navLabel><text>{escape(ct)}</text></navLabel>")
+            lines.append(f"        <content src={quoteattr(ch)}/>")
+            lines.append("      </navPoint>")
+        lines.append("    </navPoint>")
+        i = j
+    lines.extend(["  </navMap>", "</ncx>", ""])
+    return "\n".join(lines)
+
+
+def _build_content_opf(
+    ir: BookIR,
+    uid: str,
+    spines: list[RenderedSpine],
+    image_rels: list[str],
+) -> str:
+    modified = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    meta_lines = [
+        f'    <dc:identifier id="bookid">{escape(uid)}</dc:identifier>',
+        f"    <dc:title>{escape(ir.metadata.title)}</dc:title>",
+        f"    <dc:language>{escape(ir.metadata.language or 'tr')}</dc:language>",
+        f'    <meta property="dcterms:modified">{modified}</meta>',
+    ]
+    if ir.metadata.author:
+        meta_lines.append(f"    <dc:creator>{escape(ir.metadata.author)}</dc:creator>")
+    if ir.metadata.publisher:
+        meta_lines.append(f"    <dc:publisher>{escape(ir.metadata.publisher)}</dc:publisher>")
+    if ir.metadata.cover_image and ir.metadata.cover_image in image_rels:
+        meta_lines.append('    <meta name="cover" content="cover-img"/>')
+
+    manifest: list[str] = [
+        '    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
+        '    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>',
+        '    <item id="css" href="style.css" media-type="text/css"/>',
+    ]
+    spine_refs: list[str] = []
+    for sp in spines:
+        item_id = f"sp-{sp.id}"
+        manifest.append(
+            f'    <item id={quoteattr(item_id)} href={quoteattr(sp.filename)} media-type="application/xhtml+xml"/>'
+        )
+        spine_refs.append(f'    <itemref idref={quoteattr(item_id)}/>')
+
+    for idx, rel in enumerate(image_rels, start=1):
+        is_cover = rel == ir.metadata.cover_image
+        iid = "cover-img" if is_cover else f"img-{idx}"
+        props = ' properties="cover-image"' if is_cover else ""
+        manifest.append(
+            f'    <item id={quoteattr(iid)} href={quoteattr(rel)} media-type={quoteattr(_media_type(rel))}{props}/>'
+        )
+
+    return "\n".join([
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">',
+        '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">',
+        *meta_lines,
+        "  </metadata>",
+        "  <manifest>",
+        *manifest,
+        "  </manifest>",
+        '  <spine toc="ncx">',
+        *spine_refs,
+        "  </spine>",
+        "</package>",
+        "",
+    ])
+
+
+def verify_epub_integrity(epub_path: Path) -> None:
+    """Validate EPUB ZIP layout, XML well-formedness, internal links, fragment IDs, and block targets."""
+    epub_path = Path(epub_path)
+    with zipfile.ZipFile(epub_path, "r") as zf:
+        infos = zf.infolist()
+        if not infos or infos[0].filename != "mimetype":
+            raise ValueError("EPUB violation: first archive member must be 'mimetype'")
+        if infos[0].compress_type != zipfile.ZIP_STORED:
+            raise ValueError("EPUB violation: 'mimetype' must be ZIP_STORED (uncompressed)")
+        if zf.read("mimetype") != b"application/epub+zip":
+            raise ValueError("EPUB violation: invalid mimetype content")
+
+        names = set(zf.namelist())
+        for req in ("META-INF/container.xml", "OEBPS/content.opf", "OEBPS/nav.xhtml", "OEBPS/toc.ncx"):
+            if req not in names:
+                raise ValueError(f"EPUB violation: missing required file {req}")
+            ensure_xml(zf.read(req).decode("utf-8"), req)
+
+        # Parse all XHTML members and collect their element IDs + check no <span id>
+        ids_by_member: dict[str, set[str]] = {}
+        links_to_check: list[tuple[str, str]] = []
+
+        for member in sorted(names):
+            if not member.endswith(".xhtml"):
+                continue
+            raw = zf.read(member).decode("utf-8")
+            ensure_xml(raw, member)
+            root = ET.fromstring(raw)
+            m_ids: set[str] = set()
+            for el in root.iter():
+                tag = el.tag.rsplit("}", 1)[-1]
+                eid = el.attrib.get("id")
+                if eid:
+                    if tag == "span":
+                        raise ValueError(f"CrossPoint #3798 violation: <span id={eid!r}> in {member}")
+                    m_ids.add(eid)
+                for attr in ("href", "src"):
+                    val = el.attrib.get(attr)
+                    if val and not val.startswith(("http://", "https://", "mailto:", "data:")):
+                        links_to_check.append((member, val))
+            ids_by_member[member] = m_ids
+
+        # Also check OPF manifest items exist
+        opf_root = ET.fromstring(zf.read("OEBPS/content.opf").decode("utf-8"))
+        for el in opf_root.iter():
+            if el.tag.rsplit("}", 1)[-1] == "item":
+                href = el.attrib.get("href", "")
+                target = posixpath.normpath(posixpath.join("OEBPS", href))
+                if target not in names:
+                    raise ValueError(f"EPUB manifest href missing from archive: {target}")
+
+        # Verify every internal href/src and #fragment resolves cleanly
+        for src_member, ref in links_to_check:
+            base_dir = posixpath.dirname(src_member)
+            path_part, _, frag = ref.partition("#")
+            target = src_member if not path_part else posixpath.normpath(posixpath.join(base_dir, path_part))
+            if target not in names:
+                raise ValueError(f"Broken link in {src_member}: {ref!r} -> {target} missing")
+            if frag and target in ids_by_member and frag not in ids_by_member[target]:
+                raise ValueError(f"Broken fragment in {src_member}: {ref!r} -> #{frag} missing in {target}")
+
+
+def build_epub_from_ir(
+    ir: BookIR,
+    work_dir: Path,
+    out_path: Path,
+    *,
+    profile_name: str = "xteink-x4",
+    unicode_sup: bool = False,
+    strict_ir: bool = True,
+) -> Path:
+    """Compile BookIR into a verified, atomic EPUB 3 + EPUB 2 file."""
+    verify_book_ir(ir, strict=strict_ir)
+    profile: EpubProfile = get_profile(profile_name, unicode_sup=unicode_sup)
+    spines = render_book_spines(ir, profile)
+    uid = ir.metadata.identifier or f"urn:uuid:{uuid.uuid4()}"
+
+    # Collect existing figures from work_dir
+    work_dir = Path(work_dir)
+    image_rels: list[str] = []
+    image_payloads: dict[str, bytes] = {}
+    for rel in ir.figures:
+        img_p = work_dir / rel
+        if img_p.is_file():
+            image_rels.append(rel)
+            image_payloads[rel] = _prepare_image_bytes(img_p, profile.max_image_width)
+
+    toc_entries = _toc_tree_entries(ir, spines)
+    nav_xhtml = _build_nav_xhtml(ir, toc_entries)
+    toc_ncx = _build_toc_ncx(uid, ir.metadata.title, toc_entries)
+    content_opf = _build_content_opf(ir, uid, spines, image_rels)
+
+    # Pre-validate all XML/XHTML through [XHT-GATE] before packaging
+    ensure_xml(_CONTAINER_XML, "META-INF/container.xml")
+    ensure_xml(content_opf, "OEBPS/content.opf")
+    nav_xhtml = ensure_xhtml(nav_xhtml, "OEBPS/nav.xhtml")
+    ensure_xml(toc_ncx, "OEBPS/toc.ncx")
+    verified_spines = [
+        RenderedSpine(sp.filename, sp.id, sp.title, sp.level, ensure_xhtml(sp.xhtml, f"OEBPS/{sp.filename}"))
+        for sp in spines
+    ]
+    spines = verified_spines
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+
+    with zipfile.ZipFile(tmp_path, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        zf.writestr("META-INF/container.xml", _CONTAINER_XML, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/content.opf", content_opf, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/nav.xhtml", nav_xhtml, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/toc.ncx", toc_ncx, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/style.css", profile.css, compress_type=zipfile.ZIP_DEFLATED)
+        for sp in spines:
+            zf.writestr(f"OEBPS/{sp.filename}", sp.xhtml, compress_type=zipfile.ZIP_DEFLATED)
+        for rel, data in image_payloads.items():
+            zf.writestr(f"OEBPS/{rel}", data, compress_type=zipfile.ZIP_DEFLATED)
+
+    verify_epub_integrity(tmp_path)
+    os.replace(tmp_path, out_path)
+    return out_path
+# @end EPUB-PACK

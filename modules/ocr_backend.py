@@ -1,0 +1,382 @@
+"""Hardware-aware local MoganOCR-TR page OCR with atomic resumable cache."""
+from __future__ import annotations
+
+import base64
+import gc
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import platform
+import re
+import shutil
+import socket
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Callable, Literal
+
+import pypdfium2 as pdfium
+
+# @start PDF-IR-OCR
+OCR_PROMPT = "Sayfayı markdown olarak yaz."
+DEFAULT_DPI = 150
+DEFAULT_MAX_TOKENS = 4000
+GGUF_REPO = "moganai/MoganOCR-TR-GGUF"
+GGUF_MODEL_FILE = "MoganOCR-TR-Q8_0.gguf"
+GGUF_MMPROJ_FILE = "mmproj-MoganOCR-TR-F16.gguf"
+MLX_REPO = "moganai/MoganOCR-TR-MLX-8bit"
+HF_REPO = "moganai/MoganOCR-TR"
+CACHE_MODEL_KEY = "MoganOCR-TR"
+
+BackendName = Literal["mlx", "transformers", "llamacpp"]
+_THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>\s*", re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"^```(?:markdown|md)?\s*\n([\s\S]*?)\n```\s*$")
+
+
+def pdf_sha1_head(pdf_path: Path, length: int = 12) -> str:
+    h = hashlib.sha1()
+    with pdf_path.open("rb") as fh:
+        h.update(fh.read(256 * 1024))
+    h.update(str(pdf_path.stat().st_size).encode())
+    return h.hexdigest()[:length]
+
+
+def effective_cpu_threads() -> int:
+    """Respect Linux cgroup v2 CPU quota (e.g. Kubernetes/Docker containers)."""
+    host = os.cpu_count() or 4
+    cg = Path("/sys/fs/cgroup/cpu.max")
+    if cg.exists():
+        try:
+            quota, period = cg.read_text().strip().split()[:2]
+            if quota != "max" and int(period) > 0:
+                return max(1, min(host, int(quota) // int(period)))
+        except (ValueError, OSError):
+            pass
+    return max(1, host)
+
+
+def detect_ocr_backend(preferred: str = "auto") -> BackendName:
+    if preferred in ("mlx", "transformers", "llamacpp"):
+        return preferred  # type: ignore[return-value]
+    if platform.system() == "Darwin" and platform.machine() == "arm64":
+        if importlib.util.find_spec("mlx_vlm") is not None:
+            return "mlx"
+    if importlib.util.find_spec("torch") is not None:
+        try:
+            import torch
+            if torch.cuda.is_available():
+                return "transformers"
+        except Exception:
+            pass
+    return "llamacpp"
+
+
+def has_repetition_loop(text: str) -> bool:
+    """Detect degenerate VLM repetition loops (substring or repeated-line stalls)."""
+    s = text.strip()
+    if len(s) < 120:
+        return False
+    # Exact >=30-char substring appearing >=4 times (handles any repeat period)
+    win = 30
+    seen: dict[str, int] = {}
+    for i in range(0, min(len(s), 12000) - win + 1):
+        chunk = s[i : i + win]
+        if len(chunk.strip()) < 20:
+            continue
+        cnt = seen.get(chunk, 0) + 1
+        if cnt >= 4:
+            return True
+        seen[chunk] = cnt
+    # >= 4 identical non-trivial lines
+    line_counts: dict[str, int] = {}
+    for ln in s.splitlines():
+        k = ln.strip()
+        if len(k) >= 20:
+            line_counts[k] = line_counts.get(k, 0) + 1
+            if line_counts[k] >= 4:
+                return True
+    return False
+
+
+def _clean_vlm_output(raw: str) -> str:
+    txt = _THINK_BLOCK_RE.sub("", raw).strip()
+    m = _CODE_FENCE_RE.match(txt)
+    if m:
+        txt = m.group(1).strip()
+    return txt
+
+
+class OcrPageCache:
+    """Atomic per-page JSON cache for resumable and cross-machine OCR runs."""
+
+    def __init__(self, cache_dir: Path, pdf_sha1: str, model_id: str, dpi: int = DEFAULT_DPI) -> None:
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.pdf_sha1 = pdf_sha1
+        self.model_id = model_id
+        self.dpi = dpi
+
+    def _path(self, page_idx: int) -> Path:
+        return self.cache_dir / f"p{page_idx:04d}.json"
+
+    def get(self, page_idx: int) -> str | None:
+        p = self._path(page_idx)
+        if not p.exists():
+            return None
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if (
+            obj.get("pdf_sha1") == self.pdf_sha1
+            and obj.get("page_idx") == page_idx
+            and obj.get("model_id") == self.model_id
+            and obj.get("dpi") == self.dpi
+            and isinstance(obj.get("text"), str)
+        ):
+            return obj["text"]
+        return None
+
+    def put(self, page_idx: int, text: str, backend: str = "") -> Path:
+        p = self._path(page_idx)
+        tmp = p.with_suffix(".json.tmp")
+        payload = {
+            "pdf_sha1": self.pdf_sha1,
+            "page_idx": page_idx,
+            "model_id": self.model_id,
+            "dpi": self.dpi,
+            "backend": backend,
+            "text": text,
+        }
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+        return p
+
+
+def _find_llama_server() -> Path:
+    env_bin = os.environ.get("LLAMA_SERVER_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return Path(env_bin)
+    found = shutil.which("llama-server")
+    if found:
+        return Path(found)
+    candidates = [
+        *Path.home().glob(".cache/pdf2epub/llama*/**/llama-server"),
+        *Path("/tmp/llama-pilot").glob("**/llama-server"),
+    ]
+    for c in candidates:
+        if c.is_file() and os.access(c, os.X_OK):
+            return c
+    raise FileNotFoundError(
+        "llama-server binary not found. Install llama.cpp or set LLAMA_SERVER_BIN."
+    )
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def render_page_png(pdf_path: Path, page_idx: int, dpi: int = DEFAULT_DPI) -> bytes:
+    """Render a single PDF page to PNG bytes and release pypdfium2 handles immediately."""
+    pdf = pdfium.PdfDocument(str(pdf_path))
+    try:
+        page = pdf[page_idx]
+        bmp = page.render(scale=dpi / 72.0)
+        pil_img = bmp.to_pil()
+        buf = io.BytesIO()
+        pil_img.save(buf, format="PNG")
+        return buf.getvalue()
+    finally:
+        bmp = page = None  # type: ignore[assignment]
+        pdf.close()
+        gc.collect()
+
+
+class OcrSession:
+    """Managed local MoganOCR-TR inference session (mlx / transformers / llamacpp)."""
+
+    def __init__(self, backend: str = "auto", threads: int | None = None) -> None:
+        self.backend: BackendName = detect_ocr_backend(backend)
+        self.threads = threads or effective_cpu_threads()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._port: int = 0
+        self._mlx_model = None
+        self._mlx_proc = None
+        self._hf_model = None
+        self._hf_proc = None
+
+    def __enter__(self) -> OcrSession:
+        if self.backend == "llamacpp":
+            self._start_llama_server()
+        elif self.backend == "mlx":
+            import mlx_vlm
+            self._mlx_model, self._mlx_proc = mlx_vlm.load(MLX_REPO)
+        elif self.backend == "transformers":
+            import torch
+            from transformers import AutoModelForImageTextToText, AutoProcessor
+            self._hf_proc = AutoProcessor.from_pretrained(HF_REPO)
+            self._hf_model = AutoModelForImageTextToText.from_pretrained(
+                HF_REPO, torch_dtype=torch.bfloat16, device_map="auto"
+            )
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._proc is not None:
+            proc, self._proc = self._proc, None
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+    def _start_llama_server(self) -> None:
+        from huggingface_hub import hf_hub_download
+
+        server_bin = _find_llama_server()
+        model_path = hf_hub_download(GGUF_REPO, GGUF_MODEL_FILE)
+        mmproj_path = hf_hub_download(GGUF_REPO, GGUF_MMPROJ_FILE)
+        self._port = _free_port()
+        env = os.environ.copy()
+        lib_dir = str(server_bin.parent)
+        env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+        cmd = [
+            str(server_bin),
+            "-m", model_path,
+            "--mmproj", mmproj_path,
+            "--host", "127.0.0.1",
+            "--port", str(self._port),
+            "-t", str(self.threads),
+            "-c", "8192",
+            "--reasoning-budget", "0",
+            "--no-warmup",
+        ]
+        self._proc = subprocess.Popen(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env
+        )
+        deadline = time.monotonic() + 120.0
+        health_url = f"http://127.0.0.1:{self._port}/health"
+        while time.monotonic() < deadline:
+            if self._proc.poll() is not None:
+                err = (self._proc.stderr.read().decode("utf-8", "ignore") if self._proc.stderr else "")
+                raise RuntimeError(f"llama-server exited early ({self._proc.returncode}): {err[-600:]}")
+            try:
+                with urllib.request.urlopen(health_url, timeout=2) as r:
+                    if r.status == 200:
+                        return
+            except Exception:
+                time.sleep(0.5)
+        self.close()
+        raise TimeoutError("llama-server did not become healthy within 120s")
+
+    def ocr_image_bytes(self, png_bytes: bytes, repeat_penalty: float = 1.0) -> str:
+        text = self._infer_once(png_bytes, repeat_penalty=repeat_penalty)
+        if repeat_penalty <= 1.0 and has_repetition_loop(text):
+            text = self._infer_once(png_bytes, repeat_penalty=1.15)
+        return text
+
+    def _infer_once(self, png_bytes: bytes, repeat_penalty: float = 1.0) -> str:
+        if self.backend == "llamacpp":
+            b64 = base64.b64encode(png_bytes).decode("ascii")
+            body = {
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                        {"type": "text", "text": OCR_PROMPT},
+                    ],
+                }],
+                "temperature": 0.0,
+                "max_tokens": DEFAULT_MAX_TOKENS,
+                "repeat_penalty": repeat_penalty,
+                "chat_template_kwargs": {"enable_thinking": False},
+            }
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self._port}/v1/chat/completions",
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=600) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return _clean_vlm_output(data["choices"][0]["message"]["content"])
+
+        if self.backend == "mlx":
+            import mlx_vlm
+            from PIL import Image
+            img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+            prompt = mlx_vlm.prompt_utils.apply_chat_template(
+                self._mlx_proc, self._mlx_model.config, OCR_PROMPT, num_images=1, enable_thinking=False
+            )
+            kwargs = {"max_tokens": DEFAULT_MAX_TOKENS, "temp": 0.0}
+            if repeat_penalty > 1.0:
+                kwargs["repetition_penalty"] = repeat_penalty
+            out = mlx_vlm.generate(self._mlx_model, self._mlx_proc, prompt, [img], **kwargs)
+            txt = out.text if hasattr(out, "text") else str(out)
+            return _clean_vlm_output(txt)
+
+        # transformers (CUDA)
+        import torch
+        from PIL import Image
+        img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+        msgs = [{"role": "user", "content": [{"type": "image", "image": img}, {"type": "text", "text": OCR_PROMPT}]}]
+        prompt = self._hf_proc.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        inputs = self._hf_proc(text=[prompt], images=[img], return_tensors="pt").to(self._hf_model.device)
+        with torch.inference_mode():
+            gen = self._hf_model.generate(
+                **inputs, max_new_tokens=DEFAULT_MAX_TOKENS, do_sample=False, repetition_penalty=repeat_penalty
+            )
+        new_toks = gen[0, inputs["input_ids"].shape[1]:]
+        return _clean_vlm_output(self._hf_proc.decode(new_toks, skip_special_tokens=True))
+
+
+def ocr_pages(
+    pdf_path: Path,
+    page_indices: list[int],
+    cache_dir: Path,
+    *,
+    backend: str = "auto",
+    dpi: int = DEFAULT_DPI,
+    on_progress: Callable[[int, int, int, bool], None] | None = None,
+) -> dict[int, str]:
+    """OCR requested pages using cache first; only boots model on cache misses."""
+    sha1 = pdf_sha1_head(pdf_path)
+    cache = OcrPageCache(cache_dir, sha1, CACHE_MODEL_KEY, dpi=dpi)
+    results: dict[int, str] = {}
+    missing: list[int] = []
+    for idx in page_indices:
+        hit = cache.get(idx)
+        if hit is not None:
+            results[idx] = hit
+        else:
+            missing.append(idx)
+
+    total = len(page_indices)
+    done = len(results)
+    if on_progress and done:
+        on_progress(done, total, -1, True)
+
+    if not missing:
+        return results
+
+    with OcrSession(backend=backend) as sess:
+        for idx in missing:
+            png = render_page_png(pdf_path, idx, dpi=dpi)
+            text = sess.ocr_image_bytes(png)
+            cache.put(idx, text, backend=sess.backend)
+            results[idx] = text
+            done += 1
+            if on_progress:
+                on_progress(done, total, idx, False)
+    return results
+# @end PDF-IR-OCR

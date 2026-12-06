@@ -1,129 +1,185 @@
 #!/usr/bin/env python3
+"""Convert PDF books to verified, Xteink-safe EPUB 3 + EPUB 2 via structured BookIR."""
+from __future__ import annotations
+
 import argparse
 import sys
 from pathlib import Path
-import modules.pdf2md as pdf2md
-import modules.mark2epub as mark2epub
-import torch
-                
+
+from modules.book_ir import assemble_book_ir, export_markdown, load_ir, save_ir
+from modules.epub_pack import build_epub_from_ir
+from modules.ir_verify import verify_book_ir
+from modules.ocr_backend import ocr_pages
+from modules.pdf_ir_extract import classify_pdf, extract_page_geoms
+from modules.pdf_layout import extract_book_layout
 
 
-# @start PDF-MD-RUN
-def main():
-    if torch.cuda.is_available():
-        print("CUDA is available. Using GPU for processing.")
-    elif torch.backends.mps.is_available():
-        print("MPS is available. Using Apple Silicon for processing.")
-    else:
-        print("CUDA is not available. Using CPU for processing.")
-        
-    parser = argparse.ArgumentParser(
-        description='Convert PDF files to EPUB format via Markdown'
-    )
-    parser.add_argument(
-        'input_path',
-        nargs='?',
-        type=str,
-        help='Path to input PDF file or directory (default: ./input/*.pdf)'
-    )
-    parser.add_argument(
-        'output_path',
-        nargs='?',
-        type=str,
-        help='Path to output directory (default: directory named after PDF)'
-    )
-    parser.add_argument(
-        '--max-pages',
-        type=int,
-        default=None,
-        help='Maximum number of pages to process'
-    )
-    parser.add_argument(
-        '--start-page',
-        type=int,
-        default=None,
-        help='Page number to start from'
-    )
-    parser.add_argument(
-        '--skip-epub',
-        action='store_true',
-        help='Skip EPUB generation, only create markdown'
-    )
-    parser.add_argument(
-        '--skip-md',
-        action='store_true',
-        help='Skip markdown generation, use existing markdown files'
-    )
-    parser.add_argument(
-        '--non-interactive',
-        action='store_true',
-        help='Accept default EPUB metadata and skip the markdown review prompt'
-    )
-    
-    args = parser.parse_args()
-    
-    # Get input path
-    input_path = Path(args.input_path) if args.input_path else pdf2md.get_default_input_dir()
-    
-    # Get queue of PDFs to process
-    queue = pdf2md.add_pdfs_to_queue(input_path)
-    print(f"Found {len(queue)} PDF files to process")
-    
-    # Process each PDF
-    failed = []
-    for pdf_path in queue:
-        print(f"\nProcessing: {pdf_path.name}")
-        
-        # Get output directory for this PDF
-        if args.output_path:
-            output_path = Path(args.output_path)
-            markdown_dir = output_path / pdf_path.stem
-        else:
-            markdown_dir = pdf2md.get_default_output_dir(pdf_path)
-            output_path = markdown_dir.parent
-            
-        try:
-            # Check if markdown directory exists when skipping MD generation
-            if args.skip_md:
-                if not markdown_dir.exists():
-                    print(f"Error: Markdown directory not found: {markdown_dir}", file=sys.stderr)
-                    failed.append(pdf_path.name)
-                    continue
-                print(f"Using existing markdown files from: {markdown_dir}")
-                
-            # Convert PDF to Markdown unless skipped
-            if not args.skip_md:
-                print("Converting PDF to Markdown...")
-                pdf2md.convert_pdf(
-                    str(pdf_path),
-                    markdown_dir,
-                    args.max_pages,
-                    args.start_page,
-                )
-            
-            # Convert Markdown to EPUB unless skipped
-            if not args.skip_epub:
-                print("Converting Markdown to EPUB...")
-                mark2epub.convert_to_epub(
-                    markdown_dir,
-                    output_path,
-                    interactive=not args.non_interactive,
-                )
-                
-        except Exception as e:
-            print(f"Error processing {pdf_path.name}: {str(e)}", file=sys.stderr)
-            failed.append(pdf_path.name)
+def _parse_pages(spec: str | None) -> list[int] | None:
+    if not spec:
+        return None
+    pages: list[int] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
             continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            pages.extend(range(int(lo), int(hi) + 1))
+        else:
+            pages.append(int(part))
+    return sorted(set(pages))
+
+
+def _collect_pdfs(input_path: Path) -> list[Path]:
+    if input_path.is_file():
+        return [input_path]
+    if input_path.is_dir():
+        return sorted(input_path.glob("*.pdf"))
+    raise FileNotFoundError(f"Input path not found: {input_path}")
+
+
+def _process_pdf(pdf_path: Path, args: argparse.Namespace) -> Path:
+    if args.output_path:
+        out_arg = Path(args.output_path)
+        if out_arg.suffix.lower() == ".epub":
+            epub_path = out_arg
+            work_dir = out_arg.parent / f".{out_arg.stem}_work"
+        else:
+            work_dir = out_arg / pdf_path.stem
+            epub_path = out_arg / f"{pdf_path.stem}.epub"
+    else:
+        work_dir = Path("output") / pdf_path.stem
+        epub_path = Path("output") / f"{pdf_path.stem}.epub"
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    page_indices = _parse_pages(args.pages)
+
+    cls = classify_pdf(pdf_path, force_ocr=args.force_ocr, no_ocr=args.no_ocr)
+    print(
+        f"[{pdf_path.name}] mode={cls.mode} "
+        f"(zero={cls.zero_text_ratio:.3f}, corrupt={cls.corrupt_word_ratio:.3f}, wide={cls.wide_glyph_ratio:.3f})"
+    )
+
+    profile = extract_book_layout(pdf_path)
+    geoms = extract_page_geoms(pdf_path, page_indices=page_indices, profile=profile)
+    target_pages = sorted(geoms.keys())
+
+    ocr_texts: dict[int, str] | None = None
+    if cls.mode == "needs_ocr":
+        # Skip blank/cover pages with zero text & no lines if page 0 is cover
+        ocr_targets = [p for p in target_pages if not (p == 0 and not geoms[p].lines)]
+        cache_dir = work_dir / "ocr_pages"
+
+        def _prog(done: int, total: int, pidx: int, cached: bool) -> None:
+            tag = "cached" if cached else f"p{pidx}"
+            print(f"  OCR {done}/{total} ({tag})", flush=True)
+
+        ocr_texts = ocr_pages(
+            pdf_path,
+            ocr_targets,
+            cache_dir,
+            backend=args.ocr_backend,
+            on_progress=_prog,
+        )
+
+    ir = assemble_book_ir(
+        pdf_path,
+        work_dir,
+        page_indices=target_pages,
+        ocr_texts=ocr_texts,
+        profile=profile,
+        geoms=geoms,
+        title=args.title,
+        author=args.author,
+        language=args.lang,
+    )
+    ir_path = save_ir(ir, work_dir / "book.ir.json")
+    rep = verify_book_ir(ir, strict=not args.lenient)
+    print(
+        f"  IR saved -> {ir_path} | sections={rep.total_sections} words={rep.total_words} "
+        f"footnotes={rep.total_footnotes} corrupt={rep.corrupt_word_rate:.4f}"
+    )
+    for w in rep.warnings:
+        print(f"  WARN: {w}", file=sys.stderr)
+
+    if args.export_md:
+        md_path = work_dir / f"{pdf_path.stem}.md"
+        md_path.write_text(export_markdown(ir), encoding="utf-8")
+        print(f"  Markdown exported -> {md_path}")
+
+    if args.skip_epub:
+        return ir_path
+
+    built = build_epub_from_ir(
+        ir,
+        work_dir,
+        epub_path,
+        profile_name=args.profile,
+        unicode_sup=args.unicode_sup,
+        strict_ir=not args.lenient,
+    )
+    print(f"  EPUB verified -> {built}")
+    return built
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Convert PDF books to verified EPUB 3 + EPUB 2 via Page-IR"
+    )
+    parser.add_argument("input_path", nargs="?", type=str, help="PDF file or directory (default: ./input)")
+    parser.add_argument("output_path", nargs="?", type=str, help="Output .epub path or directory")
+    parser.add_argument("--profile", choices=("xteink-x4", "standard"), default="xteink-x4")
+    parser.add_argument("--unicode-sup", action="store_true", help="Use Unicode superscripts (Stock OS fallback)")
+    parser.add_argument("--ocr-backend", choices=("auto", "mlx", "transformers", "llamacpp"), default="auto")
+    parser.add_argument("--force-ocr", action="store_true", help="Force local MoganOCR-TR even on clean digital PDFs")
+    parser.add_argument("--no-ocr", action="store_true", help="Disable OCR and extract PDF text layer directly")
+    parser.add_argument("--from-ir", type=str, default=None, help="Compile EPUB directly from existing book.ir.json")
+    parser.add_argument("--export-md", action="store_true", help="Also write clean Markdown export from BookIR")
+    parser.add_argument("--pages", type=str, default=None, help="Optional page subset, e.g. '5,16,87' or '0-20'")
+    parser.add_argument("--title", type=str, default=None, help="Override book title metadata")
+    parser.add_argument("--author", type=str, default=None, help="Override author metadata")
+    parser.add_argument("--lang", type=str, default="tr", help="BCP-47 language code (default: tr)")
+    parser.add_argument("--skip-epub", action="store_true", help="Stop after building & verifying BookIR JSON")
+    parser.add_argument("--lenient", action="store_true", help="Warn instead of aborting on IR quality thresholds")
+    args = parser.parse_args()
+
+    if args.from_ir:
+        ir_path = Path(args.from_ir)
+        ir = load_ir(ir_path)
+        work_dir = ir_path.parent
+        out_arg = args.output_path or args.input_path
+        out_path = Path(out_arg) if out_arg else work_dir / f"{ir.metadata.title}.epub"
+        if args.export_md:
+            (work_dir / f"{ir.metadata.title}.md").write_text(export_markdown(ir), encoding="utf-8")
+        built = build_epub_from_ir(
+            ir,
+            work_dir,
+            out_path,
+            profile_name=args.profile,
+            unicode_sup=args.unicode_sup,
+            strict_ir=not args.lenient,
+        )
+        print(f"EPUB verified -> {built}")
+        return
+
+    input_path = Path(args.input_path) if args.input_path else Path("input")
+    queue = _collect_pdfs(input_path)
+    if not queue:
+        print(f"No PDF files found in {input_path}", file=sys.stderr)
+        sys.exit(1)
+
+    failed: list[str] = []
+    for pdf_path in queue:
+        try:
+            _process_pdf(pdf_path, args)
+        except Exception as exc:
+            print(f"Error processing {pdf_path.name}: {exc}", file=sys.stderr)
+            failed.append(pdf_path.name)
 
     if failed:
-        print(
-            f"\nFailed to process {len(failed)} of {len(queue)} PDF file(s):",
-            file=sys.stderr,
-        )
-        for name in failed:
-            print(f"  - {name}", file=sys.stderr)
+        print(f"\nFailed {len(failed)}/{len(queue)} file(s): {', '.join(failed)}", file=sys.stderr)
         sys.exit(1)
-# @end PDF-MD-RUN
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()
