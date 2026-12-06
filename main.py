@@ -77,20 +77,43 @@ def _process_pdf(pdf_path: Path, args: argparse.Namespace) -> Path:
         # Skip blank/cover pages with zero text & no lines if page 0 is cover
         ocr_targets = [p for p in target_pages if not (p == 0 and not geoms[p].lines)]
         cache_dir = work_dir / "ocr_pages"
+        try:
+            from tqdm import tqdm
+        except ImportError:
+            tqdm = None  # type: ignore[assignment]
 
-        def _prog(done: int, total: int, pidx: int, cached: bool) -> None:
-            tag = "cached" if cached else f"p{pidx}"
-            print(f"  OCR {done}/{total} ({tag})", flush=True)
+        if tqdm is not None:
+            with tqdm(total=len(ocr_targets), desc="OCR", unit="page", dynamic_ncols=True) as pbar:
+                def _prog(done: int, total: int, pidx: int, cached: bool) -> None:
+                    delta = done - pbar.n
+                    if delta > 0:
+                        pbar.update(delta)
+                    pbar.set_postfix_str("cached" if cached else f"p{pidx}", refresh=False)
 
-        ocr_texts = ocr_pages(
-            pdf_path,
-            ocr_targets,
-            cache_dir,
-            backend=args.ocr_backend,
-            batch_size=args.ocr_batch_size,
-            workers=args.ocr_workers,
-            on_progress=_prog,
-        )
+                ocr_texts = ocr_pages(
+                    pdf_path,
+                    ocr_targets,
+                    cache_dir,
+                    backend=args.ocr_backend,
+                    batch_size=args.ocr_batch_size,
+                    workers=args.ocr_workers,
+                    on_progress=_prog,
+                )
+        else:
+            def _prog_plain(done: int, total: int, pidx: int, cached: bool) -> None:
+                tag = "cached" if cached else f"p{pidx}"
+                print(f"\r  OCR {done}/{total} ({tag})", end="", flush=True)
+
+            ocr_texts = ocr_pages(
+                pdf_path,
+                ocr_targets,
+                cache_dir,
+                backend=args.ocr_backend,
+                batch_size=args.ocr_batch_size,
+                workers=args.ocr_workers,
+                on_progress=_prog_plain,
+            )
+            print()
 
     ir = assemble_book_ir(
         pdf_path,
