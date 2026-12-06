@@ -251,6 +251,8 @@ class OcrSession:
         self._port: int = 0
         self._mlx_model = None
         self._mlx_proc = None
+        self._mlx_prompt: str | None = None
+        self._batch_supported: bool = True
         self._hf_model = None
         self._hf_proc = None
 
@@ -260,6 +262,9 @@ class OcrSession:
         elif self.backend == "mlx":
             import mlx_vlm
             self._mlx_model, self._mlx_proc = mlx_vlm.load(MLX_REPO)
+            self._mlx_prompt = mlx_vlm.prompt_utils.apply_chat_template(
+                self._mlx_proc, self._mlx_model.config, OCR_PROMPT, num_images=1, enable_thinking=False
+            )
         elif self.backend == "transformers":
             import torch
             from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -386,10 +391,11 @@ class OcrSession:
             return _clean_vlm_output("".join(chunks))
 
         if self.backend == "mlx":
+            import mlx.core as mx
             import mlx_vlm
             from PIL import Image
             img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
-            prompt = mlx_vlm.prompt_utils.apply_chat_template(
+            prompt = self._mlx_prompt or mlx_vlm.prompt_utils.apply_chat_template(
                 self._mlx_proc, self._mlx_model.config, OCR_PROMPT, num_images=1, enable_thinking=False
             )
             kwargs: dict[str, object] = {
@@ -399,11 +405,33 @@ class OcrSession:
             }
             if repeat_penalty > 1.0:
                 kwargs["repetition_penalty"] = repeat_penalty
+            # Stream when supported so VLM loops abort mid-page instead of running to max_tokens
+            if hasattr(mlx_vlm, "stream_generate"):
+                chunks: list[str] = []
+                acc_len = 0
+                next_check = 256
+                try:
+                    stream = mlx_vlm.stream_generate(self._mlx_model, self._mlx_proc, prompt, [img], **kwargs)
+                except TypeError:
+                    kwargs.pop("prefill_step_size", None)
+                    stream = mlx_vlm.stream_generate(self._mlx_model, self._mlx_proc, prompt, [img], **kwargs)
+                for tok in stream:
+                    piece = tok.text if hasattr(tok, "text") else str(tok)
+                    if piece:
+                        chunks.append(piece)
+                        acc_len += len(piece)
+                        if repeat_penalty <= 1.0 and acc_len >= next_check:
+                            next_check = acc_len + 160
+                            if has_repetition_loop("".join(chunks)):
+                                break
+                mx.clear_cache()
+                return _clean_vlm_output("".join(chunks))
             try:
                 out = mlx_vlm.generate(self._mlx_model, self._mlx_proc, prompt, [img], **kwargs)
             except TypeError:
                 kwargs.pop("prefill_step_size", None)
                 out = mlx_vlm.generate(self._mlx_model, self._mlx_proc, prompt, [img], **kwargs)
+            mx.clear_cache()
             txt = out.text if hasattr(out, "text") else str(out)
             return _clean_vlm_output(txt)
 
@@ -422,8 +450,8 @@ class OcrSession:
         return _clean_vlm_output(self._hf_proc.decode(new_toks, skip_special_tokens=True))
 
     def ocr_image_batch(self, png_batch: list[bytes]) -> list[str]:
-        """Batch OCR for Apple Silicon MLX (keeps Metal GPU saturated); falls back cleanly."""
-        if len(png_batch) <= 1 or self.backend != "mlx":
+        """Optional MLX batch OCR; disables itself permanently if model/mlx-vlm lacks batch support."""
+        if len(png_batch) <= 1 or self.backend != "mlx" or not self._batch_supported:
             return [self.ocr_image_bytes(b) for b in png_batch]
         try:
             import mlx.core as mx
@@ -431,10 +459,11 @@ class OcrSession:
             from PIL import Image
 
             if not hasattr(mlx_vlm, "batch_generate"):
+                self._batch_supported = False
                 return [self.ocr_image_bytes(b) for b in png_batch]
 
             imgs = [Image.open(io.BytesIO(b)).convert("RGB") for b in png_batch]
-            prompt = mlx_vlm.prompt_utils.apply_chat_template(
+            prompt = self._mlx_prompt or mlx_vlm.prompt_utils.apply_chat_template(
                 self._mlx_proc, self._mlx_model.config, OCR_PROMPT, num_images=1, enable_thinking=False
             )
             prompts = [prompt] * len(imgs)
@@ -448,13 +477,13 @@ class OcrSession:
             )
             raw_texts = res.texts if hasattr(res, "texts") else list(res)
             cleaned = [_clean_vlm_output(str(t)) for t in raw_texts]
-            # Retry only individual pages that looped
             for i, txt in enumerate(cleaned):
                 if has_repetition_loop(txt):
                     cleaned[i] = self._infer_once(png_batch[i], repeat_penalty=1.15)
             mx.clear_cache()
             return cleaned
         except Exception:
+            self._batch_supported = False
             return [self.ocr_image_bytes(b) for b in png_batch]
 
 
@@ -528,7 +557,9 @@ def ocr_pages(
         return results
 
     with OcrSession(backend=backend) as sess:
-        eff_batch = batch_size if batch_size > 0 else (4 if sess.backend == "mlx" else 1)
+        # Qwen3.5 hybrid DeltaNet/attention cache is incompatible with mlx_vlm.batch_generate;
+        # default to batch=1 + background CPU prefetch + live stream_generate loop abort.
+        eff_batch = max(1, batch_size) if batch_size > 0 else 1
         pending_ids: list[int] = []
         pending_pngs: list[bytes] = []
 

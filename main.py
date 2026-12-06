@@ -148,7 +148,7 @@ def main() -> None:
     parser.add_argument("--profile", choices=("xteink-x4", "standard"), default="xteink-x4")
     parser.add_argument("--unicode-sup", action="store_true", help="Use Unicode superscripts (Stock OS fallback)")
     parser.add_argument("--ocr-backend", choices=("auto", "mlx", "transformers", "llamacpp"), default="auto")
-    parser.add_argument("--ocr-batch-size", type=int, default=0, help="Pages per MLX GPU batch (0=auto: 4 on MLX, 1 on CPU)")
+    parser.add_argument("--ocr-batch-size", type=int, default=1, help="Pages per MLX batch (default: 1; batch_generate is experimental for Qwen3.5)")
     parser.add_argument("--cache-dir", type=str, default=None, help="Explicit cache/work directory for ocr_pages and book.ir.json")
     parser.add_argument("--force-ocr", action="store_true", help="Force local MoganOCR-TR even on clean digital PDFs")
     parser.add_argument("--no-ocr", action="store_true", help="Disable OCR and extract PDF text layer directly")
