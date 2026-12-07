@@ -1078,6 +1078,7 @@ def assemble_book_ir(
     title: str | None = None,
     author: str | None = None,
     language: str = "tr",
+    on_progress: object | None = None,
 ) -> BookIR:
     """Assemble a complete BookIR from PageGeom + either clean_digital or MoganOCR-TR outputs."""
     pdf_path = Path(pdf_path)
@@ -1129,6 +1130,8 @@ def assemble_book_ir(
         return cur_sec
 
     for p_idx in ordered_pages:
+        if on_progress is not None:
+            on_progress(1)  # type: ignore[operator]
         if p_idx == 0 and cover_image:
             continue
         pg = geoms[p_idx]

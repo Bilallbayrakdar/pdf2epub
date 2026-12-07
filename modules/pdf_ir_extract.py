@@ -200,6 +200,7 @@ def extract_page_geoms(
     pdf_path: Path | str,
     page_indices: list[int] | None = None,
     profile: object | None = None,
+    on_progress: object | None = None,
 ) -> dict[int, PageGeom]:
     """Extract per-page 2D visual lines, styles, margin counters, superscripts, footnote rules, and figures."""
     resolved = str(Path(pdf_path).resolve())
@@ -372,6 +373,8 @@ def extract_page_geoms(
                 )
             finally:
                 obj = tp = page = None
+                if on_progress is not None:
+                    on_progress(1)  # type: ignore[operator]
         return result
     finally:
         gc.collect()

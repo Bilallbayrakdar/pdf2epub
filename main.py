@@ -68,8 +68,28 @@ def _process_pdf(pdf_path: Path, args: argparse.Namespace) -> Path:
         f"| cache={work_dir}"
     )
 
+    try:
+        from tqdm import tqdm
+    except ImportError:
+        tqdm = None  # type: ignore[assignment]
+
+    print("  [1/5] Scanning PDF layout...", flush=True)
     profile = extract_book_layout(pdf_path)
-    geoms = extract_page_geoms(pdf_path, page_indices=page_indices, profile=profile)
+    total_target = len(page_indices) if page_indices is not None else profile.page_count
+    print(
+        f"        pages={profile.page_count} toc={list(profile.toc_pages)} "
+        f"chapters={len(profile.chapter_openings)} footnotes={len(profile.footnote_zones)}",
+        flush=True,
+    )
+
+    if tqdm is not None:
+        with tqdm(total=total_target, desc="  [2/5] Geometry", unit="page", dynamic_ncols=True) as pbar:
+            geoms = extract_page_geoms(
+                pdf_path, page_indices=page_indices, profile=profile, on_progress=pbar.update
+            )
+    else:
+        print(f"  [2/5] Extracting geometry ({total_target} pages)...", flush=True)
+        geoms = extract_page_geoms(pdf_path, page_indices=page_indices, profile=profile)
     target_pages = sorted(geoms.keys())
 
     ocr_texts: dict[int, str] | None = None
@@ -77,13 +97,9 @@ def _process_pdf(pdf_path: Path, args: argparse.Namespace) -> Path:
         # Skip blank/cover pages with zero text & no lines if page 0 is cover
         ocr_targets = [p for p in target_pages if not (p == 0 and not geoms[p].lines)]
         cache_dir = work_dir / "ocr_pages"
-        try:
-            from tqdm import tqdm
-        except ImportError:
-            tqdm = None  # type: ignore[assignment]
 
         if tqdm is not None:
-            with tqdm(total=len(ocr_targets), desc="OCR", unit="page", dynamic_ncols=True) as pbar:
+            with tqdm(total=len(ocr_targets), desc="  [3/5] OCR", unit="page", dynamic_ncols=True) as pbar:
                 def _prog(done: int, total: int, pidx: int, cached: bool) -> None:
                     delta = done - pbar.n
                     if delta > 0:
@@ -102,7 +118,7 @@ def _process_pdf(pdf_path: Path, args: argparse.Namespace) -> Path:
         else:
             def _prog_plain(done: int, total: int, pidx: int, cached: bool) -> None:
                 tag = "cached" if cached else f"p{pidx}"
-                print(f"\r  OCR {done}/{total} ({tag})", end="", flush=True)
+                print(f"\r  [3/5] OCR {done}/{total} ({tag})", end="", flush=True)
 
             ocr_texts = ocr_pages(
                 pdf_path,
@@ -114,19 +130,38 @@ def _process_pdf(pdf_path: Path, args: argparse.Namespace) -> Path:
                 on_progress=_prog_plain,
             )
             print()
+    else:
+        print("  [3/5] OCR skipped (clean_digital)", flush=True)
 
-    ir = assemble_book_ir(
-        pdf_path,
-        work_dir,
-        page_indices=target_pages,
-        ocr_texts=ocr_texts,
-        profile=profile,
-        geoms=geoms,
-        title=args.title,
-        author=args.author,
-        language=args.lang,
-    )
+    if tqdm is not None:
+        with tqdm(total=len(target_pages), desc="  [4/5] BookIR", unit="page", dynamic_ncols=True) as pbar:
+            ir = assemble_book_ir(
+                pdf_path,
+                work_dir,
+                page_indices=target_pages,
+                ocr_texts=ocr_texts,
+                profile=profile,
+                geoms=geoms,
+                title=args.title,
+                author=args.author,
+                language=args.lang,
+                on_progress=pbar.update,
+            )
+    else:
+        print(f"  [4/5] Assembling BookIR ({len(target_pages)} pages)...", flush=True)
+        ir = assemble_book_ir(
+            pdf_path,
+            work_dir,
+            page_indices=target_pages,
+            ocr_texts=ocr_texts,
+            profile=profile,
+            geoms=geoms,
+            title=args.title,
+            author=args.author,
+            language=args.lang,
+        )
     ir_path = save_ir(ir, work_dir / "book.ir.json")
+    print("        Verifying BookIR...", flush=True)
     check_loops = cls.mode == "needs_ocr"
     try:
         rep = verify_book_ir(ir, strict=not args.lenient, check_ocr_loops=check_loops)
@@ -138,8 +173,9 @@ def _process_pdf(pdf_path: Path, args: argparse.Namespace) -> Path:
         )
         raise exc
     print(
-        f"  IR saved -> {ir_path} | sections={rep.total_sections} words={rep.total_words} "
-        f"footnotes={rep.total_footnotes} corrupt={rep.corrupt_word_rate:.4f}"
+        f"        IR saved -> {ir_path} | sections={rep.total_sections} words={rep.total_words} "
+        f"footnotes={rep.total_footnotes} corrupt={rep.corrupt_word_rate:.4f}",
+        flush=True,
     )
     for w in rep.warnings:
         print(f"  WARN: {w}", file=sys.stderr)
@@ -147,7 +183,7 @@ def _process_pdf(pdf_path: Path, args: argparse.Namespace) -> Path:
     if args.export_md:
         md_path = work_dir / f"{pdf_path.stem}.md"
         md_path.write_text(export_markdown(ir), encoding="utf-8")
-        print(f"  Markdown exported -> {md_path}")
+        print(f"        Markdown exported -> {md_path}", flush=True)
 
     if args.skip_epub:
         return ir_path
@@ -161,8 +197,9 @@ def _process_pdf(pdf_path: Path, args: argparse.Namespace) -> Path:
         verse_layout=args.verse_layout,
         strict_ir=not args.lenient,
         check_ocr_loops=check_loops,
+        on_stage=lambda s: print(f"  [5/5] EPUB: {s}...", flush=True),
     )
-    print(f"  EPUB verified -> {built}")
+    print(f"  EPUB verified -> {built}", flush=True)
     return built
 
 

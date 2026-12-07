@@ -281,12 +281,18 @@ def build_epub_from_ir(
     verse_layout: str | None = None,
     strict_ir: bool = True,
     check_ocr_loops: bool = True,
+    on_stage: object | None = None,
 ) -> Path:
     """Compile BookIR into a verified, atomic EPUB 3 + EPUB 2 file."""
+    def _stage(msg: str) -> None:
+        if on_stage is not None:
+            on_stage(msg)  # type: ignore[operator]
+
     verify_book_ir(ir, strict=strict_ir, check_ocr_loops=check_ocr_loops)
     profile: EpubProfile = get_profile(
         profile_name, unicode_sup=unicode_sup, verse_layout=verse_layout  # type: ignore[arg-type]
     )
+    _stage(f"rendering {len(ir.sections)} spines")
     spines = render_book_spines(ir, profile)
     uid = ir.metadata.identifier or f"urn:uuid:{uuid.uuid4()}"
 
@@ -294,6 +300,8 @@ def build_epub_from_ir(
     work_dir = Path(work_dir)
     image_rels: list[str] = []
     image_payloads: dict[str, bytes] = {}
+    if ir.figures:
+        _stage(f"preparing {len(ir.figures)} image(s)")
     for rel in ir.figures:
         img_p = work_dir / rel
         if img_p.is_file():
@@ -306,6 +314,7 @@ def build_epub_from_ir(
     content_opf = _build_content_opf(ir, uid, spines, image_rels)
 
     # Pre-validate all XML/XHTML through [XHT-GATE] before packaging
+    _stage(f"validating {len(spines)} XHTML spine(s)")
     ensure_xml(_CONTAINER_XML, "META-INF/container.xml")
     ensure_xml(content_opf, "OEBPS/content.opf")
     nav_xhtml = ensure_xhtml(nav_xhtml, "OEBPS/nav.xhtml")
@@ -320,6 +329,7 @@ def build_epub_from_ir(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
 
+    _stage("packing & verifying EPUB archive")
     with zipfile.ZipFile(tmp_path, "w") as zf:
         zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
         zf.writestr("META-INF/container.xml", _CONTAINER_XML, compress_type=zipfile.ZIP_DEFLATED)
