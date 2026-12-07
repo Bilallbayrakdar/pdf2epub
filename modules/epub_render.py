@@ -17,6 +17,7 @@ from modules.book_ir import (
     TableBlock,
     TextRun,
     TocEntry,
+    VerseLine,
 )
 from modules.epub_profiles import EpubProfile, to_unicode_sup
 
@@ -132,6 +133,45 @@ def _render_block(
         return f"<p{id_attr}{cls_attr}>{inner}</p>"
 
     if isinstance(blk, StanzaBlock):
+        if profile.verse_layout == "grouped":
+            # Group lines into flowing verse-group paragraphs (split at numbered verse groups
+            # like 5/10/15/20 inside long stanzas, separated cleanly by paragraph margin)
+            groups: list[list[VerseLine]] = []
+            cur_grp: list[VerseLine] = []
+            for vl in blk.lines:
+                if vl.line_num is not None and cur_grp:
+                    groups.append(cur_grp)
+                    cur_grp = [vl]
+                else:
+                    cur_grp.append(vl)
+            if cur_grp:
+                groups.append(cur_grp)
+
+            paras: list[str] = []
+            for grp in groups:
+                slot = []
+                chunks: list[str] = []
+                for idx_l, vl in enumerate(grp):
+                    inner = _render_runs(vl.runs, profile, claimed_ref_ids, slot).strip()
+                    if not inner:
+                        continue
+                    if vl.line_num is not None:
+                        num_str = str(vl.line_num)
+                        prefix = (
+                            f"{escape(to_unicode_sup(num_str))}&#160;"
+                            if profile.unicode_sup
+                            else f'<sup class="vn">{escape(num_str)}</sup>&#160;'
+                        )
+                        inner = prefix + inner
+                    if chunks and chunks[-1].endswith("-") and not chunks[-1].endswith("--"):
+                        chunks[-1] = chunks[-1][:-1] + inner
+                    else:
+                        chunks.append(inner)
+                id_attr = f' id="{slot[0]}"' if slot else ""
+                if chunks:
+                    paras.append(f'<p{id_attr} class="vg">{" ".join(chunks)}</p>')
+            return "\n".join(paras)
+
         line_html: list[str] = []
         for vl in blk.lines:
             slot = []

@@ -351,6 +351,14 @@ def extract_page_geoms(
                 short_lines = sum(1 for bw in body_widths if max_bw > 80.0 and bw < SHORT_LINE_WIDTH_RATIO * max_bw)
                 is_verse = mc_hits >= 2 or (len(body_widths) >= 10 and short_lines >= 8 and short_lines / len(body_widths) >= 0.55)
 
+                # Drop full-page scanned background overlays on pages that have body text
+                if len(vlines) >= 3 and w * h > 0:
+                    page_area = w * h
+                    figures = [
+                        fb for fb in figures
+                        if ((fb.bbox[2] - fb.bbox[0]) * (fb.bbox[3] - fb.bbox[1])) / page_area < 0.78
+                    ]
+
                 result[pi] = PageGeom(
                     page_index=pi,
                     width=w,

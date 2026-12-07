@@ -465,9 +465,19 @@ def project_ocr_to_verse_lines(
 
     stanzas: list[StanzaBlock] = []
     cur_lines: list[VerseLine] = []
+    # Also promote OCR-leading multiple-of-5 counters when PageGeom missed one (e.g. '5 yoldaşlarına...')
+    known_nums = sorted(c for c in expected_counters if c > 0)
     for i, (j0, j1) in enumerate(splits):
         vl = vlines[i]
-        cur_lines.append(VerseLine(line_num=vl.margin_counter, runs=_tokens_to_runs(tokens[j0:j1])))
+        seg_toks = list(tokens[j0:j1])
+        lnum = vl.margin_counter
+        if lnum is None and len(seg_toks) >= 2 and seg_toks[0][0].isdigit():
+            cand = int(seg_toks[0][0])
+            if cand > 0 and cand % 5 == 0 and cand not in expected_counters:
+                if not known_nums or cand <= max(known_nums) + 10:
+                    lnum = cand
+                    seg_toks = seg_toks[1:]
+        cur_lines.append(VerseLine(line_num=lnum, runs=_tokens_to_runs(seg_toks)))
         if i + 1 < k_lines and steps[i] > med_step * 1.35:
             stanzas.append(StanzaBlock(lines=cur_lines))
             cur_lines = []
@@ -705,7 +715,7 @@ def _parse_html_table(html_str: str) -> TableBlock | None:
     return TableBlock(headers=headers, rows=rows)
 
 
-def _parse_markdown_blocks(lines: list[str]) -> list[Block]:
+def _parse_markdown_blocks(lines: list[str], *, preserve_lines: bool = False) -> list[Block]:
     """Convert non-verse Markdown (including HTML <table>) lines into IR blocks."""
     blocks: list[Block] = []
     i = 0
@@ -740,6 +750,11 @@ def _parse_markdown_blocks(lines: list[str]) -> list[Block]:
                 rows.append([c.strip() for c in lines[i].strip().strip("|").split("|")])
                 i += 1
             blocks.append(TableBlock(headers=headers, rows=rows))
+            continue
+        if preserve_lines:
+            # Keep every individual line separate (critical for TOC pages!)
+            blocks.append(ParagraphBlock(runs=_parse_inline_md(s), role="toc_entry"))
+            i += 1
             continue
         # Paragraph accumulation until blank line / heading / table
         para_parts: list[str] = []
@@ -813,7 +828,7 @@ def _line_height(vl: VisualLine) -> float:
 
 
 def _extract_clean_digital_page(
-    pg: PageGeom, running_keys: set[str]
+    pg: PageGeom, running_keys: set[str], *, allow_verse: bool = True, preserve_lines: bool = False
 ) -> tuple[list[Block], list[tuple[str, list[TextRun]]]]:
     """Build blocks and footnotes directly from clean_digital PageGeom."""
     body_lines: list[VisualLine] = []
@@ -857,8 +872,14 @@ def _extract_clean_digital_page(
     sizes = [_line_height(vl) for vl in body_lines]
     med_fs = median(sizes) if sizes else 10.0
 
+    # TOC pages: keep every physical line separate so entries never merge into one paragraph
+    if preserve_lines:
+        for vl in body_lines:
+            blocks.append(ParagraphBlock(runs=_spans_to_runs(vl), role="toc_entry"))
+        return blocks, footnotes
+
     # Verse page: preserve every individual line & stanza gap (PDF Y increases upward)
-    if pg.is_verse_page:
+    if allow_verse and pg.is_verse_page:
         steps = [body_lines[i].bbox[1] - body_lines[i + 1].bbox[1] for i in range(len(body_lines) - 1)]
         pos_steps = [s for s in steps if s > 2.0]
         med_step = median(pos_steps) if pos_steps else med_fs * 1.3
@@ -907,7 +928,7 @@ def _extract_clean_digital_page(
 
 
 def _extract_ocr_page(
-    pg: PageGeom, ocr_text: str, running_keys: set[str]
+    pg: PageGeom, ocr_text: str, running_keys: set[str], *, allow_verse: bool = True, preserve_lines: bool = False
 ) -> tuple[list[Block], list[tuple[str, list[TextRun]]]]:
     """Combine MoganOCR-TR page text with PageGeom 2D layout."""
     body_lines, raw_fns = _split_ocr_body_and_footnotes(
@@ -915,7 +936,7 @@ def _extract_ocr_page(
     )
     footnotes = [(mk, _parse_inline_md(txt)) for mk, txt in raw_fns]
 
-    if pg.is_verse_page:
+    if allow_verse and pg.is_verse_page:
         # Keep non-heading, non-footnote, non-header visual lines for projection
         geom_body = [
             vl for vl in pg.lines
@@ -955,7 +976,7 @@ def _extract_ocr_page(
         blocks.extend(stanzas)
         return blocks, footnotes
 
-    blocks = _parse_markdown_blocks(body_lines)
+    blocks = _parse_markdown_blocks(body_lines, preserve_lines=preserve_lines)
     return blocks, footnotes
 
 
@@ -991,23 +1012,46 @@ def _render_figure_crop(
         gc.collect()
 
 
+_TOC_LEADER_RE = re.compile(r"[\._\-·…]{3,}")
+_TOC_INLINE_ENTRY_RE = re.compile(
+    r"([A-ZÇĞİÖŞÜ][^\n]*?)\s+(?:[\._\-·…]{2,}\s*)?(\d{1,4}|[ivxlcdm]{1,7})(?=\s+[A-ZÇĞİÖŞÜ]|$)"
+)
+_ROMAN_PREFIX_RE = re.compile(r"^([IVXLCDM]+)\.\s*(.*)$")
+
+
+def _clean_toc_title(raw: str) -> str:
+    s = _TOC_LEADER_RE.sub(" ", raw)
+    return re.sub(r"\s+", " ", s).strip(" ._-·…")
+
+
 def _parse_toc_entries_from_blocks(blocks: list[Block]) -> list[tuple[str, str]]:
-    """Extract (title, page_label) pairs from TOC section blocks."""
+    """Extract (title, page_label) pairs from TOC section blocks (tables, lines, or inline OCR)."""
     rows: list[tuple[str, str]] = []
     for blk in blocks:
         if isinstance(blk, TableBlock):
             for r in blk.rows:
-                if len(r) >= 2 and r[0].strip():
-                    rows.append((r[0].strip(), r[-1].strip()))
+                if len(r) >= 2 and _clean_toc_title(r[0]):
+                    rows.append((_clean_toc_title(r[0]), r[-1].strip()))
         elif isinstance(blk, ParagraphBlock):
             txt = "".join(r.text for r in blk.runs).strip()
             for ln in txt.splitlines():
-                s = ln.strip()
-                if not s:
+                s = re.sub(r"\s+", " ", ln).strip()
+                if not s or _norm_key(s) in ("icindekiler", "contents"):
                     continue
+                # If OCR merged multiple TOC rows onto one very long line, split per entry
+                if len(s) > 130:
+                    hits = _TOC_INLINE_ENTRY_RE.findall(s)
+                    if len(hits) >= 2:
+                        for t, pg_lbl in hits:
+                            ct = _clean_toc_title(t)
+                            if len(ct) >= 2:
+                                rows.append((ct, pg_lbl.strip()))
+                        continue
                 m = _TOC_PAGE_NUM_RE.match(s) or _TOC_SPACE_NUM_RE.match(s)
-                if m and len(m.group(1).strip()) >= 2:
-                    rows.append((m.group(1).strip(), m.group(2).strip()))
+                if m:
+                    ct = _clean_toc_title(m.group(1))
+                    if len(ct) >= 2:
+                        rows.append((ct, m.group(2).strip()))
     return rows
 
 
@@ -1088,10 +1132,16 @@ def assemble_book_ir(
         if p_idx == 0 and cover_image:
             continue
         pg = geoms[p_idx]
+        is_toc_pg = p_idx in toc_page_set
+        allow_v = (p_idx > profile.imprint_end_page) and (not is_toc_pg)
         if ocr_texts is not None and p_idx in ocr_texts:
-            page_blocks, page_raw_fns = _extract_ocr_page(pg, ocr_texts[p_idx], running_keys)
+            page_blocks, page_raw_fns = _extract_ocr_page(
+                pg, ocr_texts[p_idx], running_keys, allow_verse=allow_v, preserve_lines=is_toc_pg
+            )
         else:
-            page_blocks, page_raw_fns = _extract_clean_digital_page(pg, running_keys)
+            page_blocks, page_raw_fns = _extract_clean_digital_page(
+                pg, running_keys, allow_verse=allow_v, preserve_lines=is_toc_pg
+            )
 
         # Render surviving non-decorative figures on this page
         for fi, fbox in enumerate(pg.figures):
@@ -1162,9 +1212,10 @@ def assemble_book_ir(
 
         cur_sec.blocks.extend(page_blocks)
 
-    # Build clickable BookIR.toc aligned 1-to-1 to real section IDs
+    # Build clickable BookIR.toc aligned 1-to-1 to real section IDs (with Roman prefix & completeness fallback)
     toc_entries: list[TocEntry] = []
-    sec_by_norm = {_norm_key(s.title): s for s in sections if s.kind != "toc"}
+    body_sections = [s for s in sections if s.kind != "toc"]
+    sec_by_norm = {_norm_key(s.title): s for s in body_sections}
     used_sec_ids: set[str] = set()
     if toc_raw_rows:
         for raw_title, page_lbl in toc_raw_rows:
@@ -1172,18 +1223,27 @@ def assemble_book_ir(
             matched = sec_by_norm.get(nk)
             if matched is not None and matched.id in used_sec_ids:
                 matched = None
+            rm_toc = _ROMAN_PREFIX_RE.match(raw_title)
+            toc_roman = rm_toc.group(1) if rm_toc else None
+            toc_sub = rm_toc.group(2).strip() if rm_toc else raw_title
             if matched is None:
                 best_sc, best_s = 0.0, None
-                for s in sections:
-                    if s.kind == "toc" or s.id in used_sec_ids:
+                for s in body_sections:
+                    if s.id in used_sec_ids:
                         continue
-                    sc = _word_sim(raw_title, s.title)
+                    sc = max(_word_sim(raw_title, s.title), _word_sim(toc_sub, s.title))
+                    rm_sec = _ROMAN_PREFIX_RE.match(s.title)
+                    if toc_roman and rm_sec and rm_sec.group(1) == toc_roman:
+                        sc = max(sc, 0.92)
                     if sc > best_sc:
                         best_sc, best_s = sc, s
-                if best_s is not None and best_sc >= 0.80:
+                if best_s is not None and best_sc >= 0.72:
                     matched = best_s
             if matched is not None:
                 used_sec_ids.add(matched.id)
+                # Upgrade terse/noisy section title (e.g. 'V. Bölüm') with cleaner full TOC title
+                if len(raw_title) > len(matched.title) and matched.kind == "chapter":
+                    matched.title = raw_title
                 toc_entries.append(
                     TocEntry(
                         title=raw_title,
@@ -1192,11 +1252,13 @@ def assemble_book_ir(
                         page_label=page_lbl,
                     )
                 )
-    if not toc_entries:
-        for s in sections:
-            if s.kind == "toc":
-                continue
-            toc_entries.append(TocEntry(title=s.title, level=s.level, section_id=s.id))
+    # Guarantee TOC never drops the majority of real book sections
+    content_secs = [s for s in body_sections if s.kind != "frontmatter"]
+    if not toc_entries or (len(content_secs) >= 4 and len(toc_entries) < len(content_secs) // 2):
+        toc_entries = [
+            TocEntry(title=s.title, level=s.level, section_id=s.id)
+            for s in body_sections
+        ]
 
     book_title = (title or pdf_path.stem).strip()
     metadata = BookMetadata(

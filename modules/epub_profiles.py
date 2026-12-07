@@ -6,6 +6,7 @@ from typing import Literal
 
 # @start EPUB-PROF
 ProfileName = Literal["xteink-x4", "standard"]
+VerseLayout = Literal["grouped", "lines"]
 
 _SUP_TRANS = str.maketrans("0123456789+-()", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁽⁾")
 
@@ -56,6 +57,12 @@ p.v {
   text-indent: -1.6em;
   text-align: left;
   line-height: 1.4;
+}
+p.vg {
+  margin: 0 0 0.9em 0;
+  text-indent: 0;
+  text-align: left;
+  line-height: 1.45;
 }
 sup.vn, sup.fn-num {
   font-size: 0.72em;
@@ -123,6 +130,7 @@ class EpubProfile:
     css: str
     unicode_sup: bool = False
     max_image_width: int | None = None
+    verse_layout: VerseLayout = "grouped"
 
 
 def to_unicode_sup(text: str) -> str:
@@ -130,13 +138,19 @@ def to_unicode_sup(text: str) -> str:
     return text.translate(_SUP_TRANS)
 
 
-def get_profile(name: str = "xteink-x4", *, unicode_sup: bool = False) -> EpubProfile:
+def get_profile(
+    name: str = "xteink-x4",
+    *,
+    unicode_sup: bool = False,
+    verse_layout: VerseLayout | None = None,
+) -> EpubProfile:
     if name == "xteink-x4":
         return EpubProfile(
             name="xteink-x4",
             css=_XTEINK_X4_CSS,
             unicode_sup=unicode_sup,
             max_image_width=480,
+            verse_layout=verse_layout or "grouped",
         )
     if name == "standard":
         return EpubProfile(
@@ -144,6 +158,7 @@ def get_profile(name: str = "xteink-x4", *, unicode_sup: bool = False) -> EpubPr
             css=_STANDARD_CSS,
             unicode_sup=unicode_sup,
             max_image_width=None,
+            verse_layout=verse_layout or "lines",
         )
     raise ValueError(f"Unknown EPUB profile: {name!r} (expected 'xteink-x4' or 'standard')")
 # @end EPUB-PROF

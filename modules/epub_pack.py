@@ -278,11 +278,15 @@ def build_epub_from_ir(
     *,
     profile_name: str = "xteink-x4",
     unicode_sup: bool = False,
+    verse_layout: str | None = None,
     strict_ir: bool = True,
+    check_ocr_loops: bool = True,
 ) -> Path:
     """Compile BookIR into a verified, atomic EPUB 3 + EPUB 2 file."""
-    verify_book_ir(ir, strict=strict_ir)
-    profile: EpubProfile = get_profile(profile_name, unicode_sup=unicode_sup)
+    verify_book_ir(ir, strict=strict_ir, check_ocr_loops=check_ocr_loops)
+    profile: EpubProfile = get_profile(
+        profile_name, unicode_sup=unicode_sup, verse_layout=verse_layout  # type: ignore[arg-type]
+    )
     spines = render_book_spines(ir, profile)
     uid = ir.metadata.identifier or f"urn:uuid:{uuid.uuid4()}"
 

@@ -127,8 +127,9 @@ def _process_pdf(pdf_path: Path, args: argparse.Namespace) -> Path:
         language=args.lang,
     )
     ir_path = save_ir(ir, work_dir / "book.ir.json")
+    check_loops = cls.mode == "needs_ocr"
     try:
-        rep = verify_book_ir(ir, strict=not args.lenient)
+        rep = verify_book_ir(ir, strict=not args.lenient, check_ocr_loops=check_loops)
     except Exception as exc:
         print(
             f"  IR cached at {ir_path}. To build EPUB immediately without re-running OCR:\n"
@@ -157,7 +158,9 @@ def _process_pdf(pdf_path: Path, args: argparse.Namespace) -> Path:
         epub_path,
         profile_name=args.profile,
         unicode_sup=args.unicode_sup,
+        verse_layout=args.verse_layout,
         strict_ir=not args.lenient,
+        check_ocr_loops=check_loops,
     )
     print(f"  EPUB verified -> {built}")
     return built
@@ -170,6 +173,7 @@ def main() -> None:
     parser.add_argument("input_path", nargs="?", type=str, help="PDF file or directory (default: ./input)")
     parser.add_argument("output_path", nargs="?", type=str, help="Output .epub path or directory")
     parser.add_argument("--profile", choices=("xteink-x4", "standard"), default="xteink-x4")
+    parser.add_argument("--verse-layout", choices=("grouped", "lines"), default=None, help="Verse layout: 'grouped' (flowing verse-group paragraphs, default for xteink-x4) or 'lines' (one line per verse)")
     parser.add_argument("--unicode-sup", action="store_true", help="Use Unicode superscripts (Stock OS fallback)")
     parser.add_argument("--ocr-backend", choices=("auto", "mlx", "transformers", "llamacpp"), default="auto")
     parser.add_argument("--ocr-workers", type=int, default=0, help="Parallel OCR workers / llama-server -np slots (0=auto: 2-3 on Apple Silicon MLX, 4 on Metal llama.cpp, 1 on Linux CPU)")
@@ -201,6 +205,7 @@ def main() -> None:
             out_path,
             profile_name=args.profile,
             unicode_sup=args.unicode_sup,
+            verse_layout=args.verse_layout,
             strict_ir=not args.lenient,
         )
         print(f"EPUB verified -> {built}")

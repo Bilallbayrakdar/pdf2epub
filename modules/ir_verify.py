@@ -38,7 +38,7 @@ def _iter_runs_text(runs: list[TextRun]) -> str:
     return "".join(r.text for r in runs if not r.footnote_ref and not r.sup)
 
 
-def verify_book_ir(ir: BookIR, *, strict: bool = True) -> IrQualityReport:
+def verify_book_ir(ir: BookIR, *, strict: bool = True, check_ocr_loops: bool = True) -> IrQualityReport:
     """Audit BookIR for corrupt text, OCR loops, verse counter monotonicity, footnotes, and TOC."""
     total_words = 0
     bad_words = 0
@@ -122,7 +122,7 @@ def verify_book_ir(ir: BookIR, *, strict: bool = True) -> IrQualityReport:
 
     if strict:
         failures: list[str] = []
-        if repetition_loops > 0:
+        if check_ocr_loops and repetition_loops > 0:
             failures.append(f"repetition_loops={repetition_loops}")
         if broken_toc > 0:
             failures.append(f"broken_toc_links={broken_toc}")

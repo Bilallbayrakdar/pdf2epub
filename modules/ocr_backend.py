@@ -75,44 +75,47 @@ def detect_ocr_backend(preferred: str = "auto") -> BackendName:
     return "llamacpp"
 
 
-_CONTIG_REPEAT_RE = re.compile(r"(.{20,250}?)(?:[\s,;:.]*\1){3,}", re.DOTALL)
+def _is_meaningful_repeat(s: str) -> bool:
+    """Ignore dot leaders ('......'), rules ('------'), and pure punctuation/whitespace."""
+    alpha = sum(1 for c in s if c.isalpha())
+    return alpha >= 10 and len(set(s)) >= 4
 
 
 def find_repetition_loop(text: str) -> str | None:
-    """Return the offending phrase if text contains a local VLM repetition stall, else None."""
+    """Guaranteed O(n) detector for local VLM repetition stalls (ignores dot leaders & Homeric formulas)."""
     s = text.strip()
     if len(s) < 120:
         return None
-    # 1. Contiguous back-to-back phrase repeat (>= 4 times in a row)
-    m = _CONTIG_REPEAT_RE.search(s)
-    if m and len(m.group(1).strip()) >= 16:
-        return m.group(1).strip()[:80]
-    # 2. >= 4 consecutive identical non-trivial lines
+    # 1. >= 4 consecutive identical non-trivial alphabetic lines
     prev_ln = ""
     run = 0
     for ln in s.splitlines():
         k = ln.strip()
-        if len(k) >= 20 and k == prev_ln:
-            run += 1
-            if run >= 4:
-                return k[:80]
+        if len(k) >= 20 and _is_meaningful_repeat(k):
+            if k == prev_ln:
+                run += 1
+                if run >= 4:
+                    return k[:80]
+            else:
+                prev_ln = k
+                run = 1
         else:
-            prev_ln = k
-            run = 1 if len(k) >= 20 else 0
-    # 3. Local 1,200-char window check (>= 5 repeats of a 30-char chunk catches A-B-A-B stalls
-    #    without flagging Homeric formulas repeated pages apart)
+            prev_ln = ""
+            run = 0
+    # 2. Local 1,200-char sliding window: >= 4 repeats of a 30-char alphabetic chunk
+    #    catches contiguous & alternating VLM stalls without flagging formulas pages apart
     win = 30
     span = 1200
     step = 600
     for start in range(0, max(1, len(s) - win), step):
         seg = s[start : start + span]
         seen: dict[str, int] = {}
-        for i in range(0, len(seg) - win + 1):
+        for i in range(0, len(seg) - win + 1, 2):
             chunk = seg[i : i + win]
-            if len(chunk.strip()) < 20:
+            if not _is_meaningful_repeat(chunk):
                 continue
             cnt = seen.get(chunk, 0) + 1
-            if cnt >= 5:
+            if cnt >= 4:
                 return chunk.strip()[:80]
             seen[chunk] = cnt
     return None
@@ -256,11 +259,10 @@ def default_ocr_workers(backend: BackendName) -> int:
         # Single llama-server process with Metal continuous batching (-np N)
         return 4 if mem_gb >= 24 else 2
     if backend == "mlx":
-        # Separate MLX processes (~2.5 GB each) overlap GPU vision prefill + decode
+        # 24GB Macs hit Metal wired-memory ceiling with 2 MLX processes; default to 1 unless >=48GB
         if mem_gb >= 48:
-            return 3
-        if mem_gb >= 24:
             return 2
+        return 1
     return 1
 
 
@@ -519,6 +521,7 @@ def _iter_prefetched_pages(pdf_path: Path, indices: list[int], dpi: int):
     import threading
 
     q: queue.Queue[tuple[int, bytes | None] | None] = queue.Queue(maxsize=8)
+    err: list[BaseException] = []
 
     def _producer() -> None:
         pdf = pdfium.PdfDocument(str(pdf_path))
@@ -529,11 +532,13 @@ def _iter_prefetched_pages(pdf_path: Path, indices: list[int], dpi: int):
                     page = pdf[pi]
                     bmp = page.render(scale=dpi / 72.0)
                     buf = io.BytesIO()
-                    bmp.to_pil().save(buf, format="PNG")
+                    bmp.to_pil().save(buf, format="PNG", compress_level=1)
                     png = buf.getvalue()
                 finally:
                     bmp = page = None  # type: ignore[assignment]
                 q.put((pi, None if is_blank_page_image(png) else png))
+        except BaseException as exc:
+            err.append(exc)
         finally:
             pdf.close()
             gc.collect()
@@ -547,6 +552,8 @@ def _iter_prefetched_pages(pdf_path: Path, indices: list[int], dpi: int):
             break
         yield item
     t.join(timeout=5)
+    if err:
+        raise err[0]
 
 
 def _mlx_worker_entry(
@@ -565,12 +572,12 @@ def _mlx_worker_entry(
         for pi, png in _iter_prefetched_pages(pdf_path, shard, dpi):
             if png is None:
                 cache.put(pi, "", backend="blank-skip")
-                progress_q.put((pi, ""))  # type: ignore[attr-defined]
+                progress_q.put(pi)  # type: ignore[attr-defined]
                 continue
             rp = 1.15 if pi in retry_pages else 1.0
             text = sess.ocr_image_bytes(png, repeat_penalty=rp)
             cache.put(pi, text, backend=sess.backend)
-            progress_q.put((pi, text))  # type: ignore[attr-defined]
+            progress_q.put(pi)  # type: ignore[attr-defined]
 
 
 def ocr_pages(
@@ -631,8 +638,9 @@ def ocr_pages(
             remaining = len(missing)
             while remaining > 0:
                 try:
-                    pi, text = progress_q.get(timeout=1.0)
-                    results[pi] = text
+                    pi = progress_q.get(timeout=1.0)
+                    cached_txt = cache.get(pi)
+                    results[pi] = cached_txt if cached_txt is not None else ""
                     done += 1
                     remaining -= 1
                     if on_progress:
@@ -643,7 +651,14 @@ def ocr_pages(
             for p in procs:
                 p.join()
                 if p.exitcode not in (0, None):
-                    raise RuntimeError(f"MLX OCR worker exited with code {p.exitcode}")
+                    raise RuntimeError(
+                        f"MLX OCR worker exited with code {p.exitcode} (hint: on 24GB Macs use --ocr-workers 1 for MLX, or --ocr-backend llamacpp --ocr-workers 4)"
+                    )
+            dropped = [pi for pi in missing if pi not in results]
+            if dropped:
+                raise RuntimeError(
+                    f"OCR stopped early: {len(dropped)} page(s) missing (first: p{dropped[0]}). Re-run to resume from cache."
+                )
         finally:
             for p in procs:
                 if p.is_alive():
