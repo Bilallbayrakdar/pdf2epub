@@ -981,10 +981,17 @@ def _extract_ocr_page(
 
 
 def _render_figure_crop(
-    pdf_path: Path, page_idx: int, bbox: tuple[float, float, float, float], out_path: Path, dpi: int = 150
+    pdf_or_path: Path | pdfium.PdfDocument,
+    page_idx: int,
+    bbox: tuple[float, float, float, float],
+    out_path: Path,
+    dpi: int = 150,
+    tight_crop: bool = True,
 ) -> bool:
-    """Render a figure bbox crop from PDF and reject tiny or nearly blank crops."""
-    pdf = pdfium.PdfDocument(str(pdf_path))
+    """Render a figure bbox crop, tight-crop white page margins, and reject blank/tiny strips."""
+    owns_pdf = not isinstance(pdf_or_path, pdfium.PdfDocument)
+    pdf = pdfium.PdfDocument(str(pdf_or_path)) if owns_pdf else pdf_or_path
+    page = bmp = None
     try:
         page = pdf[page_idx]
         w_pt, h_pt = float(page.get_width()), float(page.get_height())
@@ -995,21 +1002,46 @@ def _render_figure_crop(
         y0 = max(0, int((h_pt - bbox[3]) * scale))
         x1 = min(img.width, int(bbox[2] * scale))
         y1 = min(img.height, int((h_pt - bbox[1]) * scale))
-        if (x1 - x0) < 200 or (y1 - y0) < 200 or (x1 - x0) * (y1 - y0) < 100_000:
+        if (x1 - x0) < 120 or (y1 - y0) < 90:
             return False
         crop = img.crop((x0, y0, x1, y1))
-        # Reject near-blank crops (low pixel variance)
         gray = crop.convert("L")
         ext = gray.getextrema()
-        if ext[1] - ext[0] < 20:
+        if ext[1] - ext[0] < 25:
             return False
+        if tight_crop:
+            # Find tight non-white ink bounding box so full-page white margins are stripped
+            mask = gray.point(lambda px: 255 if px < 232 else 0)
+            ink_box = mask.getbbox()
+            if ink_box is None:
+                return False
+            ix0, iy0, ix1, iy1 = ink_box
+            if (ix1 - ix0) < 130 or (iy1 - iy0) < 95 or (ix1 - ix0) * (iy1 - iy0) < 25_000:
+                return False
+            # Reject sparse speck/rule-only whitespace bands (< 0.8% ink pixels)
+            ink_hist = mask.crop(ink_box).histogram()
+            ink_px = ink_hist[255]
+            box_area = max(1, (ix1 - ix0) * (iy1 - iy0))
+            if ink_px / box_area < 0.008:
+                return False
+            pad = 10
+            crop = crop.crop((
+                max(0, ix0 - pad),
+                max(0, iy0 - pad),
+                min(crop.width, ix1 + pad),
+                min(crop.height, iy1 + pad),
+            ))
+        else:
+            if crop.width < 150 or crop.height < 150 or crop.width * crop.height < 50_000:
+                return False
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        crop.save(out_path, format="PNG")
+        crop.save(out_path, format="PNG", compress_level=1)
         return True
     finally:
         bmp = page = None  # type: ignore[assignment]
-        pdf.close()
-        gc.collect()
+        if owns_pdf:
+            pdf.close()
+            gc.collect()
 
 
 _TOC_LEADER_RE = re.compile(r"[\._\-·…]{3,}")
@@ -1025,10 +1057,12 @@ def _clean_toc_title(raw: str) -> str:
 
 
 def _parse_toc_entries_from_blocks(blocks: list[Block]) -> list[tuple[str, str]]:
-    """Extract (title, page_label) pairs from TOC section blocks (tables, lines, or inline OCR)."""
+    """Extract (title, page_label) pairs from TOC section blocks (tables, lines, wrapped, or inline OCR)."""
     rows: list[tuple[str, str]] = []
+    pending_title = ""
     for blk in blocks:
         if isinstance(blk, TableBlock):
+            pending_title = ""
             for r in blk.rows:
                 if len(r) >= 2 and _clean_toc_title(r[0]):
                     rows.append((_clean_toc_title(r[0]), r[-1].strip()))
@@ -1042,6 +1076,7 @@ def _parse_toc_entries_from_blocks(blocks: list[Block]) -> list[tuple[str, str]]
                 if len(s) > 130:
                     hits = _TOC_INLINE_ENTRY_RE.findall(s)
                     if len(hits) >= 2:
+                        pending_title = ""
                         for t, pg_lbl in hits:
                             ct = _clean_toc_title(t)
                             if len(ct) >= 2:
@@ -1049,10 +1084,65 @@ def _parse_toc_entries_from_blocks(blocks: list[Block]) -> list[tuple[str, str]]
                         continue
                 m = _TOC_PAGE_NUM_RE.match(s) or _TOC_SPACE_NUM_RE.match(s)
                 if m:
-                    ct = _clean_toc_title(m.group(1))
+                    ct = _clean_toc_title(f"{pending_title} {m.group(1)}" if pending_title else m.group(1))
+                    pending_title = ""
                     if len(ct) >= 2:
                         rows.append((ct, m.group(2).strip()))
+                elif len(s) <= 85 and not re.match(r"^(?:[IVXLCDM]+\.\s*KISIM|BÖLÜM|KISIM|PART)\b", s, re.IGNORECASE):
+                    pending_title = f"{pending_title} {s}".strip() if pending_title else s
+                else:
+                    pending_title = ""
     return rows
+
+
+def _infer_openings_from_toc(
+    toc_rows: list[tuple[str, str]],
+    geoms: dict[int, PageGeom],
+    toc_page_set: set[int],
+    page_count: int,
+) -> dict[int, tuple[str, int, str]]:
+    """Calibrate printed-page -> PDF-page offset from TOC entries and synthesize chapter openings."""
+    arabic_rows: list[tuple[str, int]] = []
+    for title_s, plbl in toc_rows:
+        if plbl.isdigit():
+            pnum = int(plbl)
+            if 1 <= pnum <= page_count + 50:
+                arabic_rows.append((title_s, pnum))
+    if len(arabic_rows) < 3:
+        return {}
+
+    # Vote on offset delta = pdf_idx - printed_page by matching TOC titles against page top lines
+    from collections import Counter
+
+    votes: Counter[int] = Counter()
+    probe = arabic_rows[:12] + arabic_rows[len(arabic_rows) // 2 : len(arabic_rows) // 2 + 6]
+    max_toc_p = max(toc_page_set) if toc_page_set else 0
+    for title_s, pnum in probe:
+        # Strip 'I. Bölüm:' prefix for flexible top-line matching
+        t_clean = re.sub(r"^[IVXLCDM0-9]+\.\s*(?:Bölüm|Kitap|Kısım|Chapter)?[:.\s-]*", "", title_s, flags=re.IGNORECASE).strip() or title_s
+        for delta in range(-15, 60):
+            cand_p = pnum + delta
+            if cand_p <= max_toc_p or cand_p not in geoms:
+                continue
+            pg = geoms[cand_p]
+            if not pg.lines:
+                continue
+            top_txt = " ".join(vl.text.strip() for vl in pg.lines[:3])
+            if _word_sim(title_s, top_txt) >= 0.58 or _word_sim(t_clean, top_txt) >= 0.62:
+                votes[delta] += 1
+                break
+    if not votes:
+        return {}
+    best_delta, best_cnt = votes.most_common(1)[0]
+    if best_cnt < 2:
+        return {}
+
+    out: dict[int, tuple[str, int, str]] = {}
+    for title_s, pnum in arabic_rows:
+        pdf_p = pnum + best_delta
+        if max_toc_p < pdf_p < page_count and pdf_p in geoms:
+            out.setdefault(pdf_p, (title_s, 1, "chapter"))
+    return out
 
 
 def _should_merge_prose(prev_blk: ParagraphBlock, next_blk: ParagraphBlock) -> bool:
@@ -1097,123 +1187,162 @@ def assemble_book_ir(
     cover_image: str | None = None
     figures: list[str] = []
     img_dir = work_dir / "images"
-    if 0 in geoms and not geoms[0].lines:
-        cover_path = img_dir / "cover.png"
-        if _render_figure_crop(pdf_path, 0, (0.0, 0.0, geoms[0].width, geoms[0].height), cover_path):
-            cover_image = "images/cover.png"
-            figures.append(cover_image)
+    fig_pdf = pdfium.PdfDocument(str(pdf_path))
+    try:
+        if 0 in geoms and not geoms[0].lines:
+            cover_path = img_dir / "cover.png"
+            if _render_figure_crop(
+                fig_pdf, 0, (0.0, 0.0, geoms[0].width, geoms[0].height), cover_path, tight_crop=False
+            ):
+                cover_image = "images/cover.png"
+                figures.append(cover_image)
 
-    # Map chapter openings and part dividers for section boundaries
-    openings_by_page: dict[int, tuple[str, int, str]] = {}
-    for p in profile.part_divider_pages:
-        openings_by_page[p] = (f"Bölüm {p}", 1, "part")
-    for op in profile.chapter_openings:
-        title_s = (" ".join(op.heading_lines) or f"Bölüm {op.page_index}").strip()
-        openings_by_page[op.page_index] = (
-            title_s,
-            1 if op.page_index in profile.part_divider_pages else 2,
-            "chapter",
-        )
-
-    toc_page_set = set(profile.toc_pages)
-    sections: list[Section] = []
-    toc_raw_rows: list[tuple[str, str]] = []
-    cur_sec: Section | None = None
-    sec_counter = 0
-
-    def _start_section(sec_title: str, level: int, kind: str) -> Section:
-        nonlocal sec_counter, cur_sec
-        sec_counter += 1
-        sid = f"sec-{sec_counter:03d}"
-        cur_sec = Section(id=sid, title=sec_title, level=level, kind=kind)
-        sections.append(cur_sec)
-        return cur_sec
-
-    for p_idx in ordered_pages:
-        if on_progress is not None:
-            on_progress(1)  # type: ignore[operator]
-        if p_idx == 0 and cover_image:
-            continue
-        pg = geoms[p_idx]
-        is_toc_pg = p_idx in toc_page_set
-        allow_v = (p_idx > profile.imprint_end_page) and (not is_toc_pg)
-        if ocr_texts is not None and p_idx in ocr_texts:
-            page_blocks, page_raw_fns = _extract_ocr_page(
-                pg, ocr_texts[p_idx], running_keys, allow_verse=allow_v, preserve_lines=is_toc_pg
-            )
-        else:
-            page_blocks, page_raw_fns = _extract_clean_digital_page(
-                pg, running_keys, allow_verse=allow_v, preserve_lines=is_toc_pg
+        # Map chapter openings and part dividers for section boundaries
+        openings_by_page: dict[int, tuple[str, int, str]] = {}
+        for p in profile.part_divider_pages:
+            openings_by_page[p] = (f"Bölüm {p}", 1, "part")
+        for op in profile.chapter_openings:
+            title_s = (" ".join(op.heading_lines) or f"Bölüm {op.page_index}").strip()
+            openings_by_page[op.page_index] = (
+                title_s,
+                1 if op.page_index in profile.part_divider_pages else 2,
+                "chapter",
             )
 
-        # Render surviving non-decorative figures on this page
-        for fi, fbox in enumerate(pg.figures):
-            fname = f"p{p_idx:04d}_fig{fi}.png"
-            if _render_figure_crop(pdf_path, p_idx, fbox.bbox, img_dir / fname):
-                rel = f"images/{fname}"
-                figures.append(rel)
-                page_blocks.append(FigureBlock(src=rel, alt=f"Şekil {len(figures)}"))
+        toc_page_set = set(profile.toc_pages)
 
-        if not page_blocks and not page_raw_fns:
-            continue
-
-        # Decide section boundary
-        if p_idx in toc_page_set:
-            if cur_sec is None or cur_sec.kind != "toc":
-                _start_section("İçindekiler", 1, "toc")
-            toc_raw_rows.extend(_parse_toc_entries_from_blocks(page_blocks))
-        elif p_idx in openings_by_page:
-            op_title, op_lvl, op_kind = openings_by_page[p_idx]
-            # Prefer clean OCR heading on that page if present
-            if page_blocks and isinstance(page_blocks[0], HeadingBlock):
-                op_title = page_blocks[0].text.strip() or op_title
-                page_blocks = page_blocks[1:]
-            _start_section(op_title, op_lvl, op_kind)
-        elif cur_sec is None:
-            first_title = pdf_path.stem
-            if page_blocks and isinstance(page_blocks[0], HeadingBlock):
-                first_title = page_blocks[0].text.strip() or first_title
-                page_blocks = page_blocks[1:]
-            kind = "frontmatter" if p_idx <= profile.imprint_end_page else "chapter"
-            _start_section(first_title, 1, kind)
-        elif cur_sec.kind == "toc":
-            # Left TOC pages -> start body/frontmatter section
-            nxt_title = "Giriş"
-            if page_blocks and isinstance(page_blocks[0], HeadingBlock):
-                nxt_title = page_blocks[0].text.strip() or nxt_title
-                page_blocks = page_blocks[1:]
-            _start_section(nxt_title, 1, "chapter")
-
-        assert cur_sec is not None
-
-        # Assign chapter-scoped sequential footnote IDs and handle cross-page continuations
-        page_fn_defs: list[FootnoteDef] = []
-        for mk, fn_runs in page_raw_fns:
-            if not mk and cur_sec.footnotes:
-                cur_sec.footnotes[-1].runs = _dehyphenate_join(cur_sec.footnotes[-1].runs, fn_runs)
+        # Pre-parse printed TOC pages so TOC page numbers can fill in missing chapter openings
+        pre_toc_rows: list[tuple[str, str]] = []
+        for tp_idx in sorted(toc_page_set):
+            if tp_idx not in geoms:
                 continue
-            fn_num = len(cur_sec.footnotes) + 1
-            fn_id = f"fn-{sec_counter}-{fn_num}"
-            fdef = FootnoteDef(id=fn_id, marker=mk or str(fn_num), runs=fn_runs)
-            cur_sec.footnotes.append(fdef)
-            page_fn_defs.append(fdef)
+            pg_t = geoms[tp_idx]
+            if ocr_texts is not None and tp_idx in ocr_texts:
+                t_blks, _ = _extract_ocr_page(pg_t, ocr_texts[tp_idx], running_keys, allow_verse=False, preserve_lines=True)
+            else:
+                t_blks, _ = _extract_clean_digital_page(pg_t, running_keys, allow_verse=False, preserve_lines=True)
+            pre_toc_rows.extend(_parse_toc_entries_from_blocks(t_blks))
 
-        # Link footnote callouts (explicit + SupAnchor fallback)
-        if page_fn_defs:
-            page_blocks = recover_footnote_callouts(page_blocks, page_fn_defs, pg.sup_anchors)
+        if pre_toc_rows and len(openings_by_page) < max(3, len(pre_toc_rows) // 3):
+            toc_openings = _infer_openings_from_toc(pre_toc_rows, geoms, toc_page_set, profile.page_count)
+            for op_p, op_val in toc_openings.items():
+                openings_by_page.setdefault(op_p, op_val)
 
-        # Rejoin prose paragraphs split across page turns (NEVER merge StanzaBlock)
-        if (
-            cur_sec.blocks
-            and page_blocks
-            and isinstance(cur_sec.blocks[-1], ParagraphBlock)
-            and isinstance(page_blocks[0], ParagraphBlock)
-            and _should_merge_prose(cur_sec.blocks[-1], page_blocks[0])
-        ):
-            cur_sec.blocks[-1].runs = _dehyphenate_join(cur_sec.blocks[-1].runs, page_blocks[0].runs)
-            page_blocks = page_blocks[1:]
+        sections: list[Section] = []
+        toc_raw_rows: list[tuple[str, str]] = []
+        cur_sec: Section | None = None
+        sec_counter = 0
 
-        cur_sec.blocks.extend(page_blocks)
+        def _start_section(sec_title: str, level: int, kind: str) -> Section:
+            nonlocal sec_counter, cur_sec
+            sec_counter += 1
+            sid = f"sec-{sec_counter:03d}"
+            cur_sec = Section(id=sid, title=sec_title, level=level, kind=kind)
+            sections.append(cur_sec)
+            return cur_sec
+
+        for p_idx in ordered_pages:
+            if on_progress is not None:
+                on_progress(1)  # type: ignore[operator]
+            if p_idx == 0 and cover_image:
+                continue
+            pg = geoms[p_idx]
+            is_toc_pg = p_idx in toc_page_set
+            allow_v = (p_idx > profile.imprint_end_page) and (not is_toc_pg)
+            if ocr_texts is not None and p_idx in ocr_texts:
+                page_blocks, page_raw_fns = _extract_ocr_page(
+                    pg, ocr_texts[p_idx], running_keys, allow_verse=allow_v, preserve_lines=is_toc_pg
+                )
+            else:
+                page_blocks, page_raw_fns = _extract_clean_digital_page(
+                    pg, running_keys, allow_verse=allow_v, preserve_lines=is_toc_pg
+                )
+
+            # Render surviving non-decorative figures (skip TOC pages; place top-band figures above captions)
+            if not is_toc_pg:
+                top_figs: list[Block] = []
+                bot_figs: list[Block] = []
+                top_text_y = max((vl.bbox[3] for vl in pg.lines), default=0.0)
+                for fi, fbox in enumerate(pg.figures):
+                    fname = f"p{p_idx:04d}_fig{fi}.png"
+                    if _render_figure_crop(fig_pdf, p_idx, fbox.bbox, img_dir / fname, tight_crop=True):
+                        rel = f"images/{fname}"
+                        figures.append(rel)
+                        fblk = FigureBlock(src=rel, alt=f"Şekil {len(figures)}")
+                        if top_text_y > 0 and fbox.bbox[1] >= top_text_y - 6.0:
+                            top_figs.append(fblk)
+                        else:
+                            bot_figs.append(fblk)
+                if top_figs:
+                    page_blocks = top_figs + page_blocks
+                if bot_figs:
+                    page_blocks.extend(bot_figs)
+
+            if not page_blocks and not page_raw_fns:
+                continue
+
+            # Decide section boundary
+            if p_idx in toc_page_set:
+                if cur_sec is None or cur_sec.kind != "toc":
+                    _start_section("İçindekiler", 1, "toc")
+                toc_raw_rows.extend(_parse_toc_entries_from_blocks(page_blocks))
+            elif p_idx in openings_by_page:
+                op_title, op_lvl, op_kind = openings_by_page[p_idx]
+                # Prefer clean OCR heading on that page if present and longer/similar
+                if page_blocks and isinstance(page_blocks[0], HeadingBlock):
+                    h_txt = page_blocks[0].text.strip()
+                    if h_txt and (not op_title or op_title.startswith("Bölüm ")):
+                        op_title = h_txt
+                    page_blocks = page_blocks[1:]
+                _start_section(op_title, op_lvl, op_kind)
+            elif cur_sec is None:
+                first_title = pdf_path.stem
+                if page_blocks and isinstance(page_blocks[0], HeadingBlock):
+                    first_title = page_blocks[0].text.strip() or first_title
+                    page_blocks = page_blocks[1:]
+                kind = "frontmatter" if p_idx <= profile.imprint_end_page else "chapter"
+                _start_section(first_title, 1, kind)
+            elif cur_sec.kind == "toc":
+                # Left TOC pages -> start body/frontmatter section
+                nxt_title = "Giriş"
+                if page_blocks and isinstance(page_blocks[0], HeadingBlock):
+                    nxt_title = page_blocks[0].text.strip() or nxt_title
+                    page_blocks = page_blocks[1:]
+                _start_section(nxt_title, 1, "chapter")
+
+            assert cur_sec is not None
+
+            # Assign chapter-scoped sequential footnote IDs and handle cross-page continuations
+            page_fn_defs: list[FootnoteDef] = []
+            for mk, fn_runs in page_raw_fns:
+                if not mk and cur_sec.footnotes:
+                    cur_sec.footnotes[-1].runs = _dehyphenate_join(cur_sec.footnotes[-1].runs, fn_runs)
+                    continue
+                fn_num = len(cur_sec.footnotes) + 1
+                fn_id = f"fn-{sec_counter}-{fn_num}"
+                fdef = FootnoteDef(id=fn_id, marker=mk or str(fn_num), runs=fn_runs)
+                cur_sec.footnotes.append(fdef)
+                page_fn_defs.append(fdef)
+
+            # Link footnote callouts (explicit + SupAnchor fallback)
+            if page_fn_defs:
+                page_blocks = recover_footnote_callouts(page_blocks, page_fn_defs, pg.sup_anchors)
+
+            # Rejoin prose paragraphs split across page turns (NEVER merge StanzaBlock)
+            if (
+                cur_sec.blocks
+                and page_blocks
+                and isinstance(cur_sec.blocks[-1], ParagraphBlock)
+                and isinstance(page_blocks[0], ParagraphBlock)
+                and _should_merge_prose(cur_sec.blocks[-1], page_blocks[0])
+            ):
+                cur_sec.blocks[-1].runs = _dehyphenate_join(cur_sec.blocks[-1].runs, page_blocks[0].runs)
+                page_blocks = page_blocks[1:]
+
+            cur_sec.blocks.extend(page_blocks)
+    finally:
+        fig_pdf.close()
+        gc.collect()
 
     # Build clickable BookIR.toc aligned 1-to-1 to real section IDs (with Roman prefix & completeness fallback)
     toc_entries: list[TocEntry] = []
@@ -1262,6 +1391,11 @@ def assemble_book_ir(
             TocEntry(title=s.title, level=s.level, section_id=s.id)
             for s in body_sections
         ]
+
+    # Ensure multi-section books always have a clickable İçindekiler page in the spine
+    if len(toc_entries) >= 2 and not any(s.kind == "toc" for s in sections):
+        insert_at = next((i for i, s in enumerate(sections) if s.kind != "frontmatter"), 0)
+        sections.insert(insert_at, Section(id="sec-toc", title="İçindekiler", level=1, kind="toc"))
 
     book_title = (title or pdf_path.stem).strip()
     metadata = BookMetadata(

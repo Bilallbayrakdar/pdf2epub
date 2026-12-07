@@ -196,6 +196,60 @@ def classify_pdf(
         pdf.close()
 
 
+def _bbox_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ix0, iy0 = max(a[0], b[0]), max(a[1], b[1])
+    ix1, iy1 = min(a[2], b[2]), min(a[3], b[3])
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    inter = (ix1 - ix0) * (iy1 - iy0)
+    aa = max(1e-6, (a[2] - a[0]) * (a[3] - a[1]))
+    ba = max(1e-6, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / (aa + ba - inter)
+
+
+def _dedupe_figures(figs: list[FigureBox], iou_thresh: float = 0.70) -> list[FigureBox]:
+    """Drop duplicate/stacked MRC image layers sharing the same bounding box."""
+    kept: list[FigureBox] = []
+    for fb in figs:
+        if not any(_bbox_iou(fb.bbox, k.bbox) >= iou_thresh for k in kept):
+            kept.append(fb)
+    return kept
+
+
+def _extract_mrc_gap_figures(
+    page_index: int, w: float, h: float, vlines: list[VisualLine], min_gap_pt: float = 85.0
+) -> list[FigureBox]:
+    """Find non-text vertical bands on MRC-scanned pages where inline illustrations live."""
+    pad = 4.0
+    margin_x = w * 0.04
+    margin_top = h * 0.04
+    margin_bot = h * 0.05
+    bands: list[tuple[float, float]] = []
+    # Ignore stray OCR speck lines inside full-page illustrations (e.g. 'r', 'I .i')
+    real_lines = [vl for vl in vlines if sum(ch.isalnum() for ch in vl.text) >= 5]
+    if not real_lines or sum(len(vl.text.strip()) for vl in real_lines) < 12:
+        return [FigureBox(page_index, (margin_x, margin_bot, w - margin_x, h - margin_top))]
+    # Sort lines top-to-bottom (PDF Y descending)
+    ordered = sorted(real_lines, key=lambda vl: -vl.bbox[3])
+    # Top band above first text line
+    y_top_lo = ordered[0].bbox[3] + pad
+    y_top_hi = h - margin_top
+    if y_top_hi - y_top_lo >= min_gap_pt:
+        bands.append((y_top_lo, y_top_hi))
+    # Middle bands between consecutive text lines
+    for i in range(len(ordered) - 1):
+        y_hi = ordered[i].bbox[1] - pad
+        y_lo = ordered[i + 1].bbox[3] + pad
+        if y_hi - y_lo >= min_gap_pt:
+            bands.append((y_lo, y_hi))
+    # Bottom band below last text line
+    y_bot_hi = ordered[-1].bbox[1] - pad
+    y_bot_lo = margin_bot
+    if y_bot_hi - y_bot_lo >= min_gap_pt:
+        bands.append((y_bot_lo, y_bot_hi))
+    return [FigureBox(page_index, (margin_x, lo, w - margin_x, hi)) for lo, hi in bands]
+
+
 def extract_page_geoms(
     pdf_path: Path | str,
     page_indices: list[int] | None = None,
@@ -236,6 +290,13 @@ def extract_page_geoms(
                             if (rt.value - lf.value) >= MIN_FIGURE_PT and (tp_v.value - bt.value) >= MIN_FIGURE_PT:
                                 figures.append(FigureBox(pi, (lf.value, bt.value, rt.value, tp_v.value)))
                     obj = None
+
+                figures = _dedupe_figures(figures)
+                page_area = max(1.0, w * h)
+                has_full_bg = any(
+                    ((fb.bbox[2] - fb.bbox[0]) * (fb.bbox[3] - fb.bbox[1])) / page_area >= 0.78
+                    for fb in figures
+                )
 
                 tp = page.get_textpage()
                 nc = tp.count_chars()
@@ -352,13 +413,18 @@ def extract_page_geoms(
                 short_lines = sum(1 for bw in body_widths if max_bw > 80.0 and bw < SHORT_LINE_WIDTH_RATIO * max_bw)
                 is_verse = mc_hits >= 2 or (len(body_widths) >= 10 and short_lines >= 8 and short_lines / len(body_widths) >= 0.55)
 
-                # Drop full-page scanned background overlays on pages that have body text
-                if len(vlines) >= 3 and w * h > 0:
-                    page_area = w * h
-                    figures = [
+                # On MRC/scanned pages (full-page background raster + text layer), replace the
+                # full-page raster bbox with clean non-text vertical bands so inline illustrations
+                # are captured without surrounding text or white margins (text-only pages yield []).
+                if has_full_bg and vlines:
+                    sub_figs = [
                         fb for fb in figures
                         if ((fb.bbox[2] - fb.bbox[0]) * (fb.bbox[3] - fb.bbox[1])) / page_area < 0.78
                     ]
+                    if sub_figs:
+                        figures = sub_figs
+                    else:
+                        figures = _extract_mrc_gap_figures(pi, w, h, vlines)
 
                 result[pi] = PageGeom(
                     page_index=pi,

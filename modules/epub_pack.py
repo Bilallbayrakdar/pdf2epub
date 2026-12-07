@@ -63,6 +63,9 @@ def _toc_tree_entries(ir: BookIR, spines: list[RenderedSpine]) -> list[tuple[str
     """Return ordered (title, href, level) entries for nav.xhtml and toc.ncx."""
     if ir.toc:
         out: list[tuple[str, str, int]] = []
+        toc_sec = next((s for s in ir.sections if s.kind == "toc"), None)
+        if toc_sec is not None:
+            out.append((toc_sec.title, _sec_filename(toc_sec.id), 1))
         for entry in ir.toc:
             href = _sec_filename(entry.section_id)
             if entry.target_id:
