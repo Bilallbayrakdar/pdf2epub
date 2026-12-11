@@ -75,6 +75,9 @@ def detect_ocr_backend(preferred: str = "auto") -> BackendName:
     return "llamacpp"
 
 
+_EXTREME_PUNCT_STALL_RE = re.compile(r"([^\w\s])\1{299,}")
+
+
 def _is_meaningful_repeat(s: str) -> bool:
     """Ignore dot leaders ('......'), rules ('------'), and pure punctuation/whitespace."""
     alpha = sum(1 for c in s if c.isalpha())
@@ -86,6 +89,10 @@ def find_repetition_loop(text: str) -> str | None:
     s = text.strip()
     if len(s) < 120:
         return None
+    # 0. Extreme single-punctuation stall (>= 300 identical punct chars in a row)
+    mp = _EXTREME_PUNCT_STALL_RE.search(s)
+    if mp:
+        return mp.group(0)[:80]
     # 1. >= 4 consecutive identical non-trivial alphabetic lines
     prev_ln = ""
     run = 0

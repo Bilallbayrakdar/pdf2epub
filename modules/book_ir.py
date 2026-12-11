@@ -16,11 +16,12 @@ import pypdfium2 as pdfium
 
 from modules.pdf_ir_extract import (
     PageGeom,
+    StyledSpan,
     SupAnchor,
     VisualLine,
     extract_page_geoms,
 )
-from modules.pdf_layout import BookLayoutProfile, extract_book_layout
+from modules.pdf_layout import BookLayoutProfile, _DIVISION_LABEL_RE, extract_book_layout, fuzzy_layout_key
 
 # @start PDF-IR-MODEL
 SCHEMA_VERSION = 1
@@ -653,7 +654,9 @@ def _strip_running_header(text: str, running_keys: set[str]) -> bool:
         return True
     if _BARE_PAGE_NUM_RE.match(text):
         return True
-    return nk in running_keys
+    if nk in running_keys:
+        return True
+    return len(text) <= 95 and fuzzy_layout_key(text) in running_keys
 
 
 def _split_ocr_body_and_footnotes(
@@ -899,9 +902,53 @@ def _extract_clean_digital_page(
             blocks.append(StanzaBlock(lines=cur_stanza))
         return blocks, footnotes
 
-    # Prose page: detect headings, paragraph indents, and vertical gaps
+    # Prose page: fold tall single-letter drop-caps into their first wrapped line
     xs = [vl.bbox[0] for vl in body_lines]
     left_margin = min(xs) if xs else 0.0
+    drop_indices: set[int] = set()
+    dc_wrapped: set[int] = set()
+    merged_lines = list(body_lines)
+    for i, vl in enumerate(merged_lines):
+        t = vl.text.strip()
+        if (
+            1 <= len(t) <= 2
+            and sum(c.isalpha() and c.isupper() for c in t) == 1
+            and _line_height(vl) >= med_fs * 1.8
+            and vl.bbox[0] <= left_margin + med_fs * 1.2
+        ):
+            dc_x1, dc_y0, dc_y1 = vl.bbox[2], vl.bbox[1], vl.bbox[3]
+            adj = [
+                j
+                for j, o in enumerate(merged_lines)
+                if j != i
+                and _line_height(o) < med_fs * 1.35
+                and o.bbox[0] >= dc_x1 - 4.0
+                and o.bbox[1] >= dc_y0 - 4.0
+                and o.bbox[3] <= dc_y1 + 6.0
+            ]
+            if adj:
+                top_j = max(adj, key=lambda j: merged_lines[j].bbox[3])
+                tgt = merged_lines[top_j]
+                if tgt.spans:
+                    sp0 = tgt.spans[0]
+                    new_spans = (StyledSpan(t + sp0.text.lstrip(), sp0.italic, sp0.bold, sp0.sup),) + tgt.spans[1:]
+                else:
+                    new_spans = (StyledSpan(t + tgt.text.lstrip()),)
+                merged_lines[top_j] = VisualLine(
+                    (vl.bbox[0], tgt.bbox[1], tgt.bbox[2], tgt.bbox[3]),
+                    t + tgt.text.lstrip(),
+                    new_spans,
+                    tgt.margin_counter,
+                    tgt.gap_below,
+                )
+                drop_indices.add(i)
+                dc_wrapped.update(adj)
+    if drop_indices:
+        kept = [(j, vl) for j, vl in enumerate(merged_lines) if j not in drop_indices]
+        dc_wrapped = {new_i for new_i, (old_j, _) in enumerate(kept) if old_j in dc_wrapped}
+        body_lines = [vl for _, vl in kept]
+
+    # Prose page: detect headings, paragraph indents, and vertical gaps
     steps = [body_lines[i].bbox[1] - body_lines[i + 1].bbox[1] for i in range(len(body_lines) - 1)]
     pos_steps = [s for s in steps if s > 2.0]
     med_step = median(pos_steps) if pos_steps else med_fs * 1.3
@@ -915,7 +962,7 @@ def _extract_clean_digital_page(
             lvl = 1 if _line_height(vl) >= med_fs * 1.45 else 2
             blocks.append(HeadingBlock(level=lvl, text=vl.text.strip()))
             continue
-        is_indent = vl.bbox[0] > left_margin + med_fs * 0.9
+        is_indent = idx not in dc_wrapped and vl.bbox[0] > left_margin + med_fs * 0.9
         prev_gap = steps[idx - 1] if idx > 0 else 0.0
         new_para = cur_runs and (is_indent or prev_gap > med_step * 1.35)
         if new_para:
@@ -1288,12 +1335,29 @@ def assemble_book_ir(
                 toc_raw_rows.extend(_parse_toc_entries_from_blocks(page_blocks))
             elif p_idx in openings_by_page:
                 op_title, op_lvl, op_kind = openings_by_page[p_idx]
-                # Prefer clean OCR heading on that page if present and longer/similar
-                if page_blocks and isinstance(page_blocks[0], HeadingBlock):
-                    h_txt = page_blocks[0].text.strip()
-                    if h_txt and (not op_title or op_title.startswith("Bölüm ")):
-                        op_title = h_txt
+                # Consume leading division label (heading or short paragraph) + title headings so they aren't duplicated
+                if page_blocks and (
+                    isinstance(page_blocks[0], HeadingBlock)
+                    or (
+                        isinstance(page_blocks[0], ParagraphBlock)
+                        and _DIVISION_LABEL_RE.match("".join(r.text for r in page_blocks[0].runs).strip())
+                    )
+                ):
+                    h0 = (
+                        page_blocks[0].text.strip()
+                        if isinstance(page_blocks[0], HeadingBlock)
+                        else "".join(r.text for r in page_blocks[0].runs).strip()
+                    )
                     page_blocks = page_blocks[1:]
+                    sub_parts: list[str] = []
+                    if _DIVISION_LABEL_RE.match(h0):
+                        while page_blocks and isinstance(page_blocks[0], HeadingBlock) and len(sub_parts) < 4:
+                            sub_parts.append(page_blocks[0].text.strip())
+                            page_blocks = page_blocks[1:]
+                    if sub_parts:
+                        op_title = f"{h0} - {' '.join(sub_parts)}"
+                    elif h0 and (not op_title or op_title.startswith("Bölüm ")):
+                        op_title = h0
                 _start_section(op_title, op_lvl, op_kind)
             elif cur_sec is None:
                 first_title = pdf_path.stem
@@ -1346,7 +1410,7 @@ def assemble_book_ir(
 
     # Build clickable BookIR.toc aligned 1-to-1 to real section IDs (with Roman prefix & completeness fallback)
     toc_entries: list[TocEntry] = []
-    body_sections = [s for s in sections if s.kind != "toc"]
+    body_sections = [s for s in sections if s.kind not in ("toc", "frontmatter")]
     sec_by_norm = {_norm_key(s.title): s for s in body_sections}
     used_sec_ids: set[str] = set()
     if toc_raw_rows:

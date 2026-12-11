@@ -45,6 +45,10 @@ _TOC_LINE_RE = re.compile(
     r"(?:\.{2,}\s*\d{1,4}\s*$|\b(?:[IVXLCDM\d]+\.\s*Bölü\w*|Bölüm|Kitap)\b.*\b\d{1,4}\s*$|\S\s+\d{1,4}\s*$)",
     re.I,
 )
+_DIVISION_LABEL_RE = re.compile(
+    r"^(?:Bölüm|Kısım|Kitap|Chapter|Part|Book|Section)\s+[0-9OoIlıIVXLCDM]{1,6}$",
+    re.I,
+)
 _INLINE_LEFT_COUNTER_RE = re.compile(
     r"^\s*([0-9][0-9OoIlısS\s]{0,5}?)\s+([A-ZÇĞİÖŞÜa-zçğıöşü\"“'‘«—–].*)$"
 )
@@ -410,33 +414,48 @@ def extract_book_layout(pdf_path: Path | str | None) -> BookLayoutProfile | None
             elif pi <= 3 and any(k in joined_key for k in _TITLE_IMPRINT_KEYS):
                 imprint_end = max(imprint_end, pi)
 
-        # 3. Running header keys (L0 at top_pct >= 0.89 repeating >= 3 pages)
+        # 3. Running header & footer keys (top y1/h >= 0.89 or bottom y0/h <= 0.14 repeating >= 3 pages)
         top_key_counts: Counter[str] = Counter()
+        bot_key_counts: Counter[str] = Counter()
         page_top_key: list[str] = [""] * n_pages
         for pi, segs in enumerate(page_body_segs):
             if not segs:
                 continue
-            _, _, _, y1, txt = segs[0]
             _, h = page_dims[pi]
-            if y1 / max(1.0, h) >= 0.89 and len(txt) <= 85:
-                fk = fuzzy_layout_key(txt)
+            _, y0_t, _, y1_t, txt_t = segs[0]
+            gap_l1 = (y0_t - segs[1][3]) / max(1.0, h) if len(segs) >= 2 else 0.0
+            if (
+                y1_t / max(1.0, h) >= 0.89
+                and len(txt_t) <= 85
+                and gap_l1 < 0.055
+                and not _DIVISION_LABEL_RE.match(txt_t.strip())
+            ):
+                fk = fuzzy_layout_key(txt_t)
                 if len(fk) >= 4:
                     page_top_key[pi] = fk
                     if pi > imprint_end and pi not in toc_set:
                         top_key_counts[fk] += 1
-        top_clusters: list[list[str]] = []
-        for fk, _ in top_key_counts.most_common():
-            placed = False
-            for cl in top_clusters:
-                if fk == cl[0] or SequenceMatcher(None, fk, cl[0]).ratio() >= 0.76:
-                    cl.append(fk)
-                    placed = True
-                    break
-            if not placed:
-                top_clusters.append([fk])
-        running_header_keys = frozenset(
-            fk for cl in top_clusters if sum(top_key_counts[x] for x in cl) >= 3 for fk in cl
-        )
+            if len(segs) >= 2 and pi > imprint_end and pi not in toc_set:
+                _, y0_b, _, _, txt_b = segs[-1]
+                if y0_b / max(1.0, h) <= 0.14 and len(txt_b) <= 85 and not _DIVISION_LABEL_RE.match(txt_b.strip()):
+                    fk_b = fuzzy_layout_key(txt_b)
+                    if len(fk_b) >= 4:
+                        bot_key_counts[fk_b] += 1
+
+        def _cluster_running(counts: Counter[str]) -> set[str]:
+            clusters: list[list[str]] = []
+            for fk, _ in counts.most_common():
+                placed = False
+                for cl in clusters:
+                    if fk == cl[0] or SequenceMatcher(None, fk, cl[0]).ratio() >= 0.76:
+                        cl.append(fk)
+                        placed = True
+                        break
+                if not placed:
+                    clusters.append([fk])
+            return {fk for cl in clusters if sum(counts[x] for x in cl) >= 3 for fk in cl}
+
+        running_header_keys = frozenset(_cluster_running(top_key_counts) | _cluster_running(bot_key_counts))
 
         # 4. Part dividers (standalone half-title pages, excluding figure/map pages)
         part_pages: list[int] = []
@@ -488,14 +507,17 @@ def extract_book_layout(pdf_path: Path | str | None) -> BookLayoutProfile | None
             if not (has_sinkage or has_display_drop):
                 continue
             hlines = [l0[4]]
+            is_div_label = bool(_DIVISION_LABEL_RE.match(l0[4].strip()))
+            max_gap_prev = 0.16 if is_div_label else 0.045
             for nxt in segs[1:4]:
                 gap_prev = (segs[len(hlines) - 1][1] - nxt[3]) / max(1.0, h)
-                if len(nxt[4]) <= 80 and gap_prev <= 0.045 and not re.search(r"[.!?:;]\s*$", nxt[4]):
+                if len(nxt[4]) <= 80 and gap_prev <= max_gap_prev and not re.search(r"[.!?:;]\s*$", nxt[4]):
                     if len(segs) > len(hlines) + 1:
                         gap_after = (nxt[1] - segs[len(hlines) + 1][3]) / max(1.0, h)
                         if gap_after >= 0.025:
                             hlines.append(nxt[4])
-                            break
+                            max_gap_prev = 0.045
+                            continue
                 break
             fk = fuzzy_layout_key(hlines[0])
             if len(fk) >= 3:

@@ -401,6 +401,9 @@ def extract_page_geoms(
                         sup_anchors.append(SupAnchor("".join(cur_sup_chars), sup_prev_word, len(vlines)))
                     if cur_chars and cur_style is not None:
                         spans.append(StyledSpan("".join(cur_chars), *cur_style))
+                    if line_txt.endswith("-") and spans and not spans[-1].text.rstrip().endswith("-"):
+                        last_sp = spans[-1]
+                        spans[-1] = StyledSpan(last_sp.text.rstrip() + "-", last_sp.italic, last_sp.bold, last_sp.sup)
 
                     if fn_rule_y == 0.0 or y0 >= fn_rule_y:
                         if 0.08 * h <= ym <= 0.89 * h:
