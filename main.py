@@ -145,6 +145,8 @@ def _process_pdf(pdf_path: Path, args: argparse.Namespace) -> Path:
                 title=args.title,
                 author=args.author,
                 language=args.lang,
+                cover_page=args.cover_page,
+                no_cover=args.no_cover,
                 on_progress=pbar.update,
             )
     else:
@@ -159,6 +161,8 @@ def _process_pdf(pdf_path: Path, args: argparse.Namespace) -> Path:
             title=args.title,
             author=args.author,
             language=args.lang,
+            cover_page=args.cover_page,
+            no_cover=args.no_cover,
         )
     ir_path = save_ir(ir, work_dir / "book.ir.json")
     print("        Verifying BookIR...", flush=True)
@@ -224,6 +228,8 @@ def main() -> None:
     parser.add_argument("--title", type=str, default=None, help="Override book title metadata")
     parser.add_argument("--author", type=str, default=None, help="Override author metadata")
     parser.add_argument("--lang", type=str, default="tr", help="BCP-47 language code (default: tr)")
+    parser.add_argument("--cover-page", type=int, default=None, help="0-based PDF page index to extract as book cover (default: auto-detect page 0)")
+    parser.add_argument("--no-cover", action="store_true", help="Disable automatic book cover extraction")
     parser.add_argument("--skip-epub", action="store_true", help="Stop after building & verifying BookIR JSON")
     parser.add_argument("--lenient", action="store_true", help="Warn instead of aborting on IR quality thresholds")
     args = parser.parse_args()

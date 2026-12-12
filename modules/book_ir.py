@@ -14,6 +14,7 @@ from typing import Any, Literal, Union
 
 import pypdfium2 as pdfium
 
+from modules.cover_extract import extract_book_cover
 from modules.pdf_ir_extract import (
     PageGeom,
     StyledSpan,
@@ -1215,6 +1216,8 @@ def assemble_book_ir(
     title: str | None = None,
     author: str | None = None,
     language: str = "tr",
+    cover_page: int | None = None,
+    no_cover: bool = False,
     on_progress: object | None = None,
 ) -> BookIR:
     """Assemble a complete BookIR from PageGeom + either clean_digital or MoganOCR-TR outputs."""
@@ -1230,19 +1233,14 @@ def assemble_book_ir(
     ordered_pages = sorted(geoms.keys())
     running_keys = {_norm_key(k) for k in profile.running_header_keys if k}
 
-    # Detect cover image on page 0 if it is an image-only page
-    cover_image: str | None = None
-    figures: list[str] = []
+    # Dedicated book cover extraction (decoupled from interior figure extraction)
+    cover_image, cover_page_idx = extract_book_cover(
+        pdf_path, work_dir, cover_page=cover_page, no_cover=no_cover
+    )
+    figures: list[str] = [cover_image] if cover_image else []
     img_dir = work_dir / "images"
     fig_pdf = pdfium.PdfDocument(str(pdf_path))
     try:
-        if 0 in geoms and not geoms[0].lines:
-            cover_path = img_dir / "cover.png"
-            if _render_figure_crop(
-                fig_pdf, 0, (0.0, 0.0, geoms[0].width, geoms[0].height), cover_path, tight_crop=False
-            ):
-                cover_image = "images/cover.png"
-                figures.append(cover_image)
 
         # Map chapter openings and part dividers for section boundaries
         openings_by_page: dict[int, tuple[str, int, str]] = {}
@@ -1291,7 +1289,7 @@ def assemble_book_ir(
         for p_idx in ordered_pages:
             if on_progress is not None:
                 on_progress(1)  # type: ignore[operator]
-            if p_idx == 0 and cover_image:
+            if cover_page_idx is not None and p_idx == cover_page_idx:
                 continue
             pg = geoms[p_idx]
             is_toc_pg = p_idx in toc_page_set

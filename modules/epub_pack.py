@@ -53,9 +53,12 @@ def _prepare_image_bytes(img_path: Path, max_width: int | None) -> bytes:
         resized = im.resize((max_width, new_h), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
         fmt = "JPEG" if img_path.suffix.lower() in (".jpg", ".jpeg") else "PNG"
-        if fmt == "JPEG" and resized.mode not in ("RGB", "L"):
-            resized = resized.convert("RGB")
-        resized.save(buf, format=fmt, optimize=True)
+        if fmt == "JPEG":
+            if resized.mode not in ("RGB", "L"):
+                resized = resized.convert("RGB")
+            resized.save(buf, format="JPEG", quality=88, optimize=True, progressive=False)
+        else:
+            resized.save(buf, format=fmt, optimize=True)
         return buf.getvalue()
 
 
@@ -195,6 +198,14 @@ def _build_content_opf(
             f'    <item id={quoteattr(iid)} href={quoteattr(rel)} media-type={quoteattr(_media_type(rel))}{props}/>'
         )
 
+    guide_lines: list[str] = []
+    if ir.metadata.cover_image and ir.metadata.cover_image in image_rels:
+        guide_lines = [
+            "  <guide>",
+            '    <reference type="cover" title="Kapak" href="cover.xhtml"/>',
+            "  </guide>",
+        ]
+
     return "\n".join([
         '<?xml version="1.0" encoding="utf-8"?>',
         '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">',
@@ -207,6 +218,7 @@ def _build_content_opf(
         '  <spine toc="ncx">',
         *spine_refs,
         "  </spine>",
+        *guide_lines,
         "</package>",
         "",
     ])
