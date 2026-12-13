@@ -1180,6 +1180,93 @@ _ROMAN_PREFIX_RE = re.compile(r"^([IVXLCDM]+)\.\s*(.*)$")
 _LOWER_OK_WORDS = frozenset(
     {"ve", "ile", "ya", "da", "de", "ki", "bir", "için", "of", "the", "and", "in", "to", "for", "on", "a", "an"}
 )
+_TOC_SMALL_WORDS = frozenset(
+    {"ve", "veya", "ya", "da", "de", "ile", "ki", "mi", "mı", "mu", "mü", "of", "the", "and", "in", "to", "for", "on", "a", "an"}
+)
+_ROMAN_TOKEN_RE = re.compile(r"^[IVXLCDM]+$")
+_VOWEL_CHARS = frozenset("AEIOUİIÖÜaeiouıiöüâîû")
+
+
+def _tr_lower(s: str, is_tr: bool) -> str:
+    if is_tr:
+        s = s.replace("İ", "i").replace("I", "ı")
+    return s.lower()
+
+
+def _tr_cap(s: str, is_tr: bool) -> str:
+    if not s:
+        return s
+    lo = _tr_lower(s, is_tr)
+    first = "İ" if (is_tr and lo[0] == "i") else ("I" if (is_tr and lo[0] == "ı") else lo[0].upper())
+    return first + lo[1:]
+
+
+def _normalize_toc_title_case(title: str, lang: str = "tr") -> str:
+    """Normalize irregular OCR mixed-case & ALL-CAPS small-caps TOC titles into consistent Title Case."""
+    is_tr = lang.lower().startswith("tr")
+    toks = title.split()
+    alpha_toks = [t for t in toks if any(c.isalpha() for c in t) and not _ROMAN_TOKEN_RE.fullmatch(t.strip(".,:;!?"))]
+    caps_toks = [t for t in alpha_toks if all(c.isupper() for c in t if c.isalpha()) and sum(c.isalpha() for c in t) >= 2]
+    mostly_caps = len(alpha_toks) > 0 and len(caps_toks) >= len(alpha_toks) * 0.6
+
+    out: list[str] = []
+    after_sep = True
+    for tok in toks:
+        if tok in ("-", "–", "—", ":", "/") or re.fullmatch(r"\d+\.?", tok):
+            out.append(tok)
+            after_sep = True
+            continue
+        bare = tok.strip(".,:;!?()\"“”'’")
+        if _ROMAN_TOKEN_RE.fullmatch(bare) and len(bare) <= 6:
+            out.append(tok)
+            after_sep = tok.endswith((".", ":", "—", "-"))
+            continue
+        letters = [c for c in bare if c.isalpha()]
+        if not letters:
+            out.append(tok)
+            after_sep = tok.endswith((":", "—", "-"))
+            continue
+        is_all_caps = len(letters) >= 2 and all(c.isupper() for c in letters)
+        lo_bare = _tr_lower(bare, is_tr)
+        # Preserve genuine short acronyms (vowel-less like TBMM/PDF, or <=3 letters like DNA/ABD in Title Case lines)
+        if is_all_caps and (
+            (2 <= len(letters) <= 5 and not any(c in _VOWEL_CHARS for c in letters))
+            or (not mostly_caps and len(letters) <= 3 and lo_bare not in _TOC_SMALL_WORDS and lo_bare not in ("bir", "eki", "not", "son"))
+        ):
+            out.append(tok)
+            after_sep = tok.endswith((":", "—", "-"))
+            continue
+
+        has_irreg = bool(re.search(r"[A-ZÇĞİÖŞÜ]{2,}['’][a-zçğıöşü]+", tok))
+        if not has_irreg:
+            for seg in re.split(r"['’\-:/]+", tok):
+                sl = [c for c in seg if c.isalpha()]
+                if len(sl) >= 2 and any(sl[k].islower() and sl[k + 1].isupper() for k in range(len(sl) - 1)):
+                    has_irreg = True
+                    break
+                if len(sl) >= 3 and sl[0].isupper() and sl[1].isupper() and any(c.islower() for c in sl[2:]):
+                    has_irreg = True
+                    break
+
+        if is_all_caps or has_irreg:
+            parts = re.split(r"(['’\-])", tok)
+            rebuilt: list[str] = []
+            for pi, p in enumerate(parts):
+                if p in ("'", "’", "-"):
+                    rebuilt.append(p)
+                elif pi > 0 and parts[pi - 1] in ("'", "’"):
+                    rebuilt.append(_tr_lower(p, is_tr))
+                elif pi == 0:
+                    lo = _tr_lower(p, is_tr)
+                    rebuilt.append(lo if (not after_sep and lo in _TOC_SMALL_WORDS) else _tr_cap(p, is_tr))
+                else:
+                    rebuilt.append(_tr_cap(p, is_tr))
+            new_tok = "".join(rebuilt)
+        else:
+            new_tok = tok
+        out.append(new_tok)
+        after_sep = new_tok.endswith((":", "—", "-", "."))
+    return " ".join(out)
 
 
 def _clean_toc_title(raw: str) -> str:
@@ -1633,6 +1720,9 @@ def assemble_book_ir(
                     display_title,
                     flags=re.I,
                 )
+                display_title = _normalize_toc_title_case(display_title, language)
+                if matched.kind == "chapter":
+                    matched.title = display_title
                 toc_entries.append(
                     TocEntry(
                         title=display_title,
@@ -1645,7 +1735,7 @@ def assemble_book_ir(
     content_secs = [s for s in body_sections if s.kind != "frontmatter"]
     if not toc_entries or (len(content_secs) >= 4 and len(toc_entries) < len(content_secs) // 2):
         toc_entries = [
-            TocEntry(title=s.title, level=s.level, section_id=s.id)
+            TocEntry(title=_normalize_toc_title_case(s.title, language), level=s.level, section_id=s.id)
             for s in body_sections
         ]
 
