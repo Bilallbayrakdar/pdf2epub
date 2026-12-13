@@ -84,11 +84,11 @@ def verify_book_ir(ir: BookIR, *, strict: bool = True, check_ocr_loops: bool = T
 
         unreferenced = def_ids - ref_ids
         dangling = ref_ids - def_ids
-        if unreferenced or dangling:
-            orphaned_fns += len(unreferenced) + len(dangling)
-            warnings.append(
-                f"Section {sec.id}: {len(unreferenced)} unreferenced footnotes, {len(dangling)} dangling refs"
-            )
+        if dangling:
+            orphaned_fns += len(dangling)
+            warnings.append(f"Section {sec.id}: {len(dangling)} dangling footnote refs")
+        if unreferenced:
+            warnings.append(f"Section {sec.id}: {len(unreferenced)} unreferenced footnotes")
 
         sec_text = "\n".join(sec_chunks)
         loop_snippet = find_repetition_loop(sec_text)

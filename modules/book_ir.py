@@ -32,8 +32,21 @@ _FOOTER_TAG_RE = re.compile(r"<footer>[\s\S]*?</footer>", re.IGNORECASE)
 _INLINE_MD_RE = re.compile(
     r"(\*\*[^*]+\*\*|\*[^*\n]+\*|<sup>[^<]+</sup>|\[\^([^\]]+)\])"
 )
-_BARE_PAGE_NUM_RE = re.compile(r"^\s*(?:\d{1,4}|[ivxlcdmIVXLCDM]{1,7})\s*$")
-_FOOTNOTE_LINE_RE = re.compile(r"^\s*(?:(\d{1,3})[.)]?|([*†‡§]))\s+(.+)$")
+_BARE_PAGE_NUM_RE = re.compile(r"^\s*(?:\d{1,4}|[ivxlcdmıIVXLCDM]{1,7})\s*$")
+_FOOTNOTE_LINE_RE = re.compile(r"^\s*(?:(\d{1,3})[.)]?|(\*{1,3}|[†‡§]|[•·]{1,3}))\s+(.+)$")
+_FN_OCR_SYM_RE = re.compile(r"^\s*(\*{1,3}|[†‡§]|[•·]{1,3}|(?:,\.{1,2}){1,2}|\.{2,6})\s+(.+)$")
+_FN_ABBREV_RE = re.compile(r"(?:^|\W)(?:s|p|pp|no|c|vol|bkz|krş|st|dr|mr|mrs|vs|vd|fig|ch|böl)\.$", re.I)
+_FN_INLINE_PUNCT_RE = re.compile(r"(?<=[.!?,;:\"”'’)\]])(\d{1,3})(?=(?:\s|$|[,.;:!?)\]”\"’—–-]))")
+_FN_INLINE_WORD_RE = re.compile(r"(?<=[a-zçğıöşü]{2})(\d{1,3})(?=(?:\s|$|[,.;:!?)\]”\"’—–-]))")
+_FN_INLINE_SYM_RE = re.compile(r"(\*{1,3}|[†‡§]|··|••)")
+_FN_INLINE_DOT_RE = re.compile(r"(?:(?<=[.!?,;:\"”'’)\]])\s*|(?<=\w))([·•])(?=(?:\s|$|[,.;:!?)\]”\"’—–-]))")
+_FN_INLINE_COMMA_DOT_RE = re.compile(r"(?<=[.!?:\"”'’])\s*(,\.{1,2})(?=(?:\s|$))")
+_FN_CONT_START_RE = re.compile(r"^(?:[a-zçğıöşü(\-–—]|Bölüm|Chapter|ve\s|s\.|p\.|pp\.|vd\.|ile\s|için\s)")
+_FN_MONTH_FOLLOW_RE = re.compile(
+    r"^\s*(?:Ocak|Şubat|Mart|Nisan|Mayıs|Haziran|Temmuz|Ağustos|Eylül|Ekim|Kasım|Aralık"
+    r"|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b",
+    re.I,
+)
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 _MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
 _HTML_TR_RE = re.compile(r"<tr\b[^>]*>([\s\S]*?)</tr>", re.IGNORECASE)
@@ -523,129 +536,302 @@ def _insert_callout_in_runs(
     return new_runs
 
 
+def _norm_fn_symbol(sym: str) -> str:
+    s = sym.strip()
+    if s in ("†", "‡", "§"):
+        return s
+    if s in ("***", "•••", "···"):
+        return "***"
+    if s in ("**", "••", "··") or (set(s) <= {".", ","} and len(s) >= 4):
+        return "**"
+    return "*"
+
+
+def _normalize_page_footnotes(
+    cur_footnotes: list[FootnoteDef],
+    page_raw_fns: list[tuple[str, list[TextRun]]],
+    sec_counter: int,
+) -> list[FootnoteDef]:
+    """Assign chapter-scoped sequential FootnoteDefs, merging wrapped false-splits and repairing OCR digit glitches."""
+    prev_num = 0
+    for f in reversed(cur_footnotes):
+        if f.marker.isdigit():
+            prev_num = int(f.marker)
+            break
+
+    nums = [int(mk.strip()) if mk.strip().isdigit() else None for mk, _ in page_raw_fns]
+    page_defs: list[FootnoteDef] = []
+    seen_stars = 0
+
+    for i, (raw_mk, fn_runs) in enumerate(page_raw_fns):
+        mk = raw_mk.strip()
+        if not mk:
+            if cur_footnotes:
+                cur_footnotes[-1].runs = _dehyphenate_join(cur_footnotes[-1].runs, fn_runs)
+            continue
+
+        if mk.isdigit() and prev_num > 0 and cur_footnotes:
+            n = int(mk)
+            next_n = next((nums[j] for j in range(i + 1, len(nums)) if nums[j] is not None), None)
+            is_page_reset = i == 0 and n == 1 and next_n in (None, 2)
+            out_of_seq = (n <= prev_num or n > prev_num + 8) and not is_page_reset
+            if out_of_seq:
+                txt0 = "".join(r.text for r in fn_runs).lstrip()
+                if next_n == prev_num + 1 or _FN_CONT_START_RE.match(txt0):
+                    # Wrapped continuation line mistakenly split on a leading number (e.g. "4. Bölüm...", "130 (1645).")
+                    sep = ". " if txt0.startswith(("Bölüm", "Chapter")) else " "
+                    merged = [TextRun(text=f"{mk}{sep}")] + fn_runs
+                    cur_footnotes[-1].runs = _dehyphenate_join(cur_footnotes[-1].runs, merged)
+                    continue
+                if (
+                    (next_n == prev_num + 2 or (next_n is None and prev_num >= 10 and abs(n - (prev_num + 1)) <= 3))
+                    and txt0
+                    and not txt0[0].islower()
+                ):
+                    # Sandwiched or page-tail OCR single-digit misread (e.g. 104 -> 103 -> 106 => 105)
+                    n = prev_num + 1
+                    mk = str(n)
+            prev_num = n
+        elif mk.isdigit():
+            prev_num = int(mk)
+        elif mk in ("*", "**", "***"):
+            # Disambiguate repeated '*' on the same page when OCR flattened '**' to '•'
+            if mk == "*" and seen_stars > 0:
+                mk = "*" * min(3, seen_stars + 1)
+            seen_stars = max(seen_stars, len(mk))
+
+        fn_num = len(cur_footnotes) + 1
+        fdef = FootnoteDef(id=f"fn-{sec_counter}-{fn_num}", marker=mk or str(fn_num), runs=fn_runs)
+        cur_footnotes.append(fdef)
+        page_defs.append(fdef)
+
+    return page_defs
+
+
 def recover_footnote_callouts(
     blocks: list[Block],
     footnotes: list[FootnoteDef],
     sup_anchors: list[SupAnchor] | tuple[SupAnchor, ...],
 ) -> list[Block]:
-    """Link inline footnote callouts and recover OCR-omitted callouts via PDF sup_anchors."""
+    """Monotonic tiered footnote callout tracer combining explicit sup runs, inline markers, and PDF SupAnchors."""
     if not footnotes:
         return blocks
 
-    fn_by_marker: dict[str, list[FootnoteDef]] = {}
-    for fn in footnotes:
-        fn_by_marker.setdefault(fn.marker, []).append(fn)
-
-    linked: set[str] = set()
-    used_idx: dict[str, int] = {}
-
-    def _claim(marker: str) -> FootnoteDef | None:
-        cands = fn_by_marker.get(marker, [])
-        i = used_idx.get(marker, 0)
-        if i < len(cands):
-            used_idx[marker] = i + 1
-            linked.add(cands[i].id)
-            return cands[i]
-        return None
-
-    # Pass 1: link explicit superscript/marker runs already present in blocks
-    def _link_runs(runs: list[TextRun]) -> list[TextRun]:
-        out: list[TextRun] = []
-        for r in runs:
-            if r.footnote_ref:
-                linked.add(r.footnote_ref)
-                out.append(r)
-                continue
-            mk = r.text.strip()
-            if r.sup and mk in fn_by_marker:
-                fn = _claim(mk)
-                if fn:
-                    out.append(TextRun(text=fn.marker, sup=True, footnote_ref=fn.id))
-                    continue
-            # Also handle inline '*' or '†' attached to words when '*' is a footnote marker
-            if not r.sup and "*" in fn_by_marker and "*" in r.text:
-                parts = r.text.split("*")
-                for pi, part in enumerate(parts):
-                    if part:
-                        out.append(TextRun(text=part, italic=r.italic, bold=r.bold, href=r.href))
-                    if pi + 1 < len(parts):
-                        fn = _claim("*")
-                        if fn:
-                            out.append(TextRun(text="*", sup=True, footnote_ref=fn.id))
-                        else:
-                            out.append(TextRun(text="*", italic=r.italic, bold=r.bold, href=r.href))
-                continue
-            out.append(r)
-        return out
-
+    # Collect run containers in reading order (skip headings, tables, figures, TOC entries)
+    containers: list[list[TextRun]] = []
     for blk in blocks:
-        if isinstance(blk, ParagraphBlock):
-            blk.runs = _link_runs(blk.runs)
+        if isinstance(blk, ParagraphBlock) and blk.role != "toc_entry":
+            containers.append(blk.runs)
         elif isinstance(blk, StanzaBlock):
             for vl in blk.lines:
-                vl.runs = _link_runs(vl.runs)
+                containers.append(vl.runs)
 
-    # Pass 2: recover OCR-omitted callouts using PDF charbox SupAnchors
-    unlinked = [fn for fn in footnotes if fn.id not in linked]
-    remaining_anchors = list(sup_anchors)
-    for fn in list(unlinked):
-        anc_idx = next(
-            (i for i, a in enumerate(remaining_anchors) if a.marker == fn.marker),
-            0 if len(remaining_anchors) == 1 and len(unlinked) == 1 else -1,
-        )
-        if anc_idx < 0:
-            continue
-        anc = remaining_anchors.pop(anc_idx)
-        inserted = False
-        for blk in blocks:
-            if isinstance(blk, ParagraphBlock):
-                res = _insert_callout_in_runs(blk.runs, anc.prev_word, fn)
-                if res is not None:
-                    blk.runs = res
-                    linked.add(fn.id)
-                    inserted = True
-                    break
-            elif isinstance(blk, StanzaBlock):
-                for vl in blk.lines:
-                    res = _insert_callout_in_runs(vl.runs, anc.prev_word, fn)
-                    if res is not None:
-                        vl.runs = res
-                        linked.add(fn.id)
-                        inserted = True
-                        break
-                if inserted:
-                    break
+    already_linked: set[str] = {
+        r.footnote_ref for runs in containers for r in runs if r.footnote_ref
+    }
+    pending = [fn for fn in footnotes if fn.id not in already_linked]
+    if not pending or not containers:
+        return blocks
 
-    # Pass 3: defensive fallback when both OCR and PDF charbox dropped a tiny '*' callout
-    for fn in footnotes:
-        if fn.id in linked:
+    target_markers = {fn.marker for fn in pending}
+    has_num = any(m.isdigit() for m in target_markers)
+    has_sym = any(not m.isdigit() for m in target_markers)
+
+    # Candidate tuple: (flat_pos, ci, ri, start, end, marker, score)
+    # start == end means insert without deleting text (SupAnchor); start < end replaces r.text[start:end].
+    cands: list[tuple[int, int, int, int, int, str, int]] = []
+    flat_pos = 0
+    last_ci = len(containers) - 1
+
+    for ci, runs in enumerate(containers):
+        for ri, r in enumerate(runs):
+            rlen = len(r.text)
+            if r.footnote_ref:
+                flat_pos += rlen
+                continue
+
+            # Tier 1: explicit superscript run
+            if r.sup:
+                mk = r.text.strip()
+                if mk in ("•", "·") and "*" in target_markers:
+                    mk = "*"
+                elif mk in ("••", "··") and "**" in target_markers:
+                    mk = "**"
+                if mk in target_markers:
+                    cands.append((flat_pos, ci, ri, 0, rlen, mk, 100))
+                flat_pos += rlen
+                continue
+
+            txt = r.text
+            # Tier 2a: inline numeric marker attached after punctuation (or cross-run after punctuation)
+            if has_num:
+                for m in _FN_INLINE_PUNCT_RE.finditer(txt):
+                    mk = m.group(1)
+                    if mk not in target_markers:
+                        continue
+                    s, e = m.start(1), m.end(1)
+                    pchar = txt[s - 1]
+                    if s >= 2 and pchar in ".," and txt[s - 2].isdigit():
+                        continue
+                    if pchar == "." and _FN_ABBREV_RE.search(txt[:s]):
+                        continue
+                    after = txt[e:]
+                    if after[:1] in ".-–—" and len(after) > 1 and after[1].isdigit():
+                        continue
+                    if pchar in "\"“'‘" and after[:1] in "\"”'’":
+                        continue
+                    cands.append((flat_pos + s, ci, ri, s, e, mk, 85))
+
+                # Cross-run boundary: previous run ended with punctuation, this run starts with marker digits
+                if ri > 0 and runs[ri - 1].text:
+                    prev_t = runs[ri - 1].text
+                    if prev_t[-1] in ".!?,;:\"”'’)]" and not (len(prev_t) >= 2 and prev_t[-1] in ".," and prev_t[-2].isdigit()):
+                        m0 = re.match(r"^(\d{1,3})(?=(?:\s|$|[,.;:!?)\]”\"’—–-]))", txt)
+                        if m0 and m0.group(1) in target_markers:
+                            if not (prev_t[-1] == "." and _FN_ABBREV_RE.search(prev_t)):
+                                after = txt[m0.end(1):]
+                                if not (after[:1] in ".-–—" and len(after) > 1 and after[1].isdigit()):
+                                    cands.append((flat_pos, ci, ri, 0, m0.end(1), m0.group(1), 85))
+
+                # Tier 2b: inline numeric marker glued directly to lowercase word end
+                for m in _FN_INLINE_WORD_RE.finditer(txt):
+                    mk = m.group(1)
+                    if mk not in target_markers:
+                        continue
+                    s, e = m.start(1), m.end(1)
+                    after = txt[e:]
+                    if after[:1] in ".-–—" and len(after) > 1 and after[1].isdigit():
+                        continue
+                    if _FN_MONTH_FOLLOW_RE.match(after):
+                        continue
+                    cands.append((flat_pos + s, ci, ri, s, e, mk, 70))
+
+            # Tier 2c: inline symbol markers (*, **, ***, †, ‡, §) and OCR-degraded star dots (·, ··, •, ,.)
+            if has_sym:
+                used_spans: list[tuple[int, int]] = []
+                for m in _FN_INLINE_SYM_RE.finditer(txt):
+                    raw_s = m.group(1)
+                    mk = _norm_fn_symbol(raw_s)
+                    if mk in target_markers:
+                        sc = 84 if raw_s[0] in "*†‡§" else 78
+                        cands.append((flat_pos + m.start(1), ci, ri, m.start(1), m.end(1), mk, sc))
+                        used_spans.append((m.start(1), m.end(1)))
+                if "*" in target_markers:
+                    for m in _FN_INLINE_DOT_RE.finditer(txt):
+                        s, e = m.start(1), m.end(1)
+                        if any(us <= s < ue for us, ue in used_spans):
+                            continue
+                        cands.append((flat_pos + s, ci, ri, s, e, "*", 75))
+                        used_spans.append((s, e))
+                    for m in _FN_INLINE_COMMA_DOT_RE.finditer(txt):
+                        s, e = m.start(1), m.end(1)
+                        if any(us <= s < ue for us, ue in used_spans):
+                            continue
+                        cands.append((flat_pos + s, ci, ri, s, e, "*", 65))
+
+            flat_pos += rlen
+
+    # Tier 3: PDF charbox SupAnchor prev_word candidates (for OCR-dropped callouts)
+    if sup_anchors:
+        for anc in sup_anchors:
+            anc_mks = (
+                [anc.marker]
+                if anc.marker in target_markers
+                else ([pending[0].marker] if len(pending) == 1 and len(sup_anchors) == 1 else [])
+            )
+            if not anc_mks or not _fold(anc.prev_word):
+                continue
+            cur_pos = 0
+            for ci, runs in enumerate(containers):
+                for ri, r in enumerate(runs):
+                    rlen = len(r.text)
+                    if not r.footnote_ref and not r.sup:
+                        is_trailing_hyphen = (
+                            ci == last_ci
+                            and ri == len(runs) - 1
+                            and bool(_TRAILING_HYPHEN_RE.search(r.text))
+                        )
+                        for m in re.finditer(r"[A-Za-zÇĞİÖŞÜçğıöşü0-9'’]+", r.text):
+                            if is_trailing_hyphen and m.end() >= len(r.text.rstrip()) - 1:
+                                continue
+                            if _word_sim(m.group(0), anc.prev_word) >= 0.78:
+                                for mk in anc_mks:
+                                    cands.append((cur_pos + m.end(), ci, ri, m.end(), m.end(), mk, 45))
+                    cur_pos += rlen
+
+    if not cands:
+        return blocks
+
+    # Monotonic DP alignment: strictly increasing flat_pos across ordered pending footnotes
+    cands.sort(key=lambda c: (c[0], -c[6]))
+    m_len, n_len = len(pending), len(cands)
+    prev_strict = [0] * n_len
+    for j in range(n_len):
+        k = j - 1
+        while k >= 0 and cands[k][0] >= cands[j][0]:
+            k -= 1
+        prev_strict[j] = k + 1  # 1-based DP column index
+
+    dp: list[list[tuple[int, int]]] = [[(0, 0)] * (n_len + 1) for _ in range(m_len + 1)]
+    choice: list[list[int]] = [[0] * (n_len + 1) for _ in range(m_len + 1)]  # 0=skip cand, 1=skip fn, 2=match
+
+    for i in range(1, m_len + 1):
+        fn_mk = pending[i - 1].marker
+        for j in range(1, n_len + 1):
+            best = dp[i][j - 1]
+            ch = 0
+            if dp[i - 1][j] > best:
+                best = dp[i - 1][j]
+                ch = 1
+            if cands[j - 1][5] == fn_mk:
+                ps = prev_strict[j - 1]
+                sc_prev, cnt_prev = dp[i - 1][ps]
+                cand_val = (sc_prev + cands[j - 1][6], cnt_prev + 1)
+                if cand_val > best:
+                    best = cand_val
+                    ch = 2
+            dp[i][j] = best
+            choice[i][j] = ch
+
+    matched: list[tuple[FootnoteDef, tuple[int, int, int, int, int, str, int]]] = []
+    i, j = m_len, n_len
+    while i > 0 and j > 0:
+        ch = choice[i][j]
+        if ch == 2:
+            matched.append((pending[i - 1], cands[j - 1]))
+            j = prev_strict[j - 1]
+            i -= 1
+        elif ch == 1:
+            i -= 1
+        else:
+            j -= 1
+
+    if not matched:
+        return blocks
+
+    # Apply matched edits in reverse order of (ci, ri, start) so offsets stay valid
+    edits_by_run: dict[tuple[int, int], list[tuple[int, int, FootnoteDef]]] = {}
+    for fn, (_, ci, ri, s, e, _, _) in matched:
+        edits_by_run.setdefault((ci, ri), []).append((s, e, fn))
+
+    for (ci, ri), edits in sorted(edits_by_run.items(), reverse=True):
+        runs = containers[ci]
+        r = runs[ri]
+        edits.sort(key=lambda x: x[0])
+        if len(edits) == 1 and edits[0][0] == 0 and edits[0][1] == len(r.text) and r.sup:
+            runs[ri] = TextRun(text=edits[0][2].marker, sup=True, footnote_ref=edits[0][2].id)
             continue
-        fn_words = [
-            w for w in re.findall(r"[A-Za-zÇĞİÖŞÜçğıöşü]{5,}", "".join(r.text for r in fn.runs))
-            if w[0].isupper()
-        ]
-        placed = False
-        for kw in fn_words[:3]:
-            for blk in blocks:
-                if isinstance(blk, ParagraphBlock):
-                    res = _insert_callout_in_runs(blk.runs, kw, fn)
-                    if res is not None:
-                        blk.runs = res
-                        linked.add(fn.id)
-                        placed = True
-                        break
-            if placed:
-                break
-        if not placed:
-            for blk in reversed(blocks):
-                if isinstance(blk, ParagraphBlock) and blk.runs:
-                    blk.runs.append(TextRun(text=fn.marker, sup=True, footnote_ref=fn.id))
-                    linked.add(fn.id)
-                    break
-                if isinstance(blk, StanzaBlock) and blk.lines:
-                    blk.lines[-1].runs.append(TextRun(text=fn.marker, sup=True, footnote_ref=fn.id))
-                    linked.add(fn.id)
-                    break
+        pieces: list[TextRun] = []
+        cursor = 0
+        for s, e, fn in edits:
+            if s > cursor:
+                pieces.append(TextRun(text=r.text[cursor:s], italic=r.italic, bold=r.bold, sup=r.sup, href=r.href))
+            pieces.append(TextRun(text=fn.marker, sup=True, footnote_ref=fn.id))
+            cursor = e
+        if cursor < len(r.text):
+            pieces.append(TextRun(text=r.text[cursor:], italic=r.italic, bold=r.bold, sup=r.sup, href=r.href))
+        runs[ri : ri + 1] = pieces
+
     return blocks
 
 
@@ -684,10 +870,10 @@ def _split_ocr_body_and_footnotes(
             continue
         m = _FOOTNOTE_LINE_RE.match(s)
         if m and (in_fn or (has_fn_rule and len(body) >= 4)):
-            mk = m.group(1) or m.group(2)
+            mk = m.group(1) or _norm_fn_symbol(m.group(2))
             fn_body = m.group(3).strip()
             # Avoid mistaking numbered headings or short list items early on page
-            if mk in ("*", "†", "‡", "§") or in_fn or len(fn_body) >= 18:
+            if mk in ("*", "**", "***", "†", "‡", "§") or in_fn or len(fn_body) >= 18:
                 in_fn = True
                 footnotes.append((mk, fn_body))
                 continue
@@ -855,13 +1041,22 @@ def _extract_clean_digital_page(
             continue
         first_txt = runs[0].text.lstrip()
         m = _FOOTNOTE_LINE_RE.match(first_txt)
+        m_sym = None if m else _FN_OCR_SYM_RE.match(first_txt)
         if m:
-            mk = m.group(1) or m.group(2)
+            mk = m.group(1) or _norm_fn_symbol(m.group(2))
             rest = m.group(3)
             new_runs = [TextRun(text=rest, italic=runs[0].italic, bold=runs[0].bold)] + runs[1:]
             footnotes.append((mk, new_runs))
-        elif re.match(r"^(?:\d{1,3}[.)]?|[*†‡§])$", first_txt.strip()) and len(runs) > 1:
-            mk = first_txt.strip().rstrip(".)")
+        elif m_sym and not (
+            set(m_sym.group(1)) <= {".", ","} and any(pmk.isdigit() for pmk, _ in footnotes)
+        ):
+            mk = _norm_fn_symbol(m_sym.group(1))
+            rest = m_sym.group(2)
+            new_runs = [TextRun(text=rest, italic=runs[0].italic, bold=runs[0].bold)] + runs[1:]
+            footnotes.append((mk, new_runs))
+        elif re.match(r"^(?:\d{1,3}[.)]?|\*{1,3}|[†‡§]|[•·]{1,3}|(?:,\.{1,2}){1,2}|\.{2,6})$", first_txt.strip()) and len(runs) > 1:
+            raw_m = first_txt.strip().rstrip(".)")
+            mk = raw_m if raw_m.isdigit() else _norm_fn_symbol(first_txt.strip())
             footnotes.append((mk, runs[1:]))
         elif footnotes:
             mk, prev_runs = footnotes[-1]
@@ -1646,19 +1841,10 @@ def assemble_book_ir(
 
             assert cur_sec is not None
 
-            # Assign chapter-scoped sequential footnote IDs and handle cross-page continuations
-            page_fn_defs: list[FootnoteDef] = []
-            for mk, fn_runs in page_raw_fns:
-                if not mk and cur_sec.footnotes:
-                    cur_sec.footnotes[-1].runs = _dehyphenate_join(cur_sec.footnotes[-1].runs, fn_runs)
-                    continue
-                fn_num = len(cur_sec.footnotes) + 1
-                fn_id = f"fn-{sec_counter}-{fn_num}"
-                fdef = FootnoteDef(id=fn_id, marker=mk or str(fn_num), runs=fn_runs)
-                cur_sec.footnotes.append(fdef)
-                page_fn_defs.append(fdef)
+            # Assign chapter-scoped sequential footnote IDs, merge false-split continuations, and repair OCR glitches
+            page_fn_defs = _normalize_page_footnotes(cur_sec.footnotes, page_raw_fns, sec_counter)
 
-            # Link footnote callouts (explicit + SupAnchor fallback)
+            # Link footnote callouts with monotonic tiered DP alignment
             if page_fn_defs:
                 page_blocks = recover_footnote_callouts(page_blocks, page_fn_defs, pg.sup_anchors)
 
