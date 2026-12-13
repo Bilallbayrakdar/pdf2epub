@@ -949,27 +949,105 @@ def _extract_clean_digital_page(
         dc_wrapped = {new_i for new_i, (old_j, _) in enumerate(kept) if old_j in dc_wrapped}
         body_lines = [vl for _, vl in kept]
 
-    # Prose page: detect headings, paragraph indents, and vertical gaps
+    # Prose page: detect headings, block-indented excerpts/epigraphs, paragraph indents, and vertical gaps
     steps = [body_lines[i].bbox[1] - body_lines[i + 1].bbox[1] for i in range(len(body_lines) - 1)]
     pos_steps = [s for s in steps if s > 2.0]
     med_step = median(pos_steps) if pos_steps else med_fs * 1.3
+    body_xs = [vl.bbox[0] for vl in body_lines if _line_height(vl) >= med_fs * 0.90]
+    body_left = min(body_xs) if body_xs else left_margin
+    right_margin = max((vl.bbox[2] for vl in body_lines), default=pg.width * 0.9)
+
+    def _is_indented_block_line(idx_i: int) -> bool:
+        if idx_i in dc_wrapped:
+            return False
+        vl_i = body_lines[idx_i]
+        return _line_height(vl_i) < med_fs * 1.22 and vl_i.bbox[0] >= body_left + med_fs * 1.4
+
+    def _emit_indented_zone(start_i: int, end_i: int, is_epigraph: bool) -> None:
+        zone = body_lines[start_i:end_i]
+        q_x0 = min(vl.bbox[0] for vl in zone)
+        q_runs: list[TextRun] = []
+        a_runs: list[TextRun] = []
+        in_attr = False
+        q_role = "epigraph" if is_epigraph else "quote"
+        a_role = "epigraph_attr" if is_epigraph else "quote"
+
+        for k, vl_z in enumerate(zone):
+            s_z = vl_z.text.strip()
+            z_step = steps[start_i + k - 1] if k > 0 else 0.0
+            prev_txt = "".join(r.text for r in q_runs).rstrip()
+            starts_dash = bool(re.match(r"^[-–—]\s*\S", s_z))
+            flush_right = vl_z.bbox[0] > q_x0 + med_fs * 1.0 and vl_z.bbox[2] >= right_margin - 12.0
+            if not in_attr and (starts_dash or (k > 0 and flush_right and bool(re.search(r'[.!?…"”\'’]$', prev_txt)))):
+                if q_runs:
+                    blocks.append(ParagraphBlock(runs=q_runs, role=q_role))
+                    q_runs = []
+                in_attr = True
+            if in_attr:
+                if a_runs and (starts_dash or z_step > med_step * 1.45):
+                    blocks.append(ParagraphBlock(runs=a_runs, role=a_role))
+                    a_runs = []
+                a_runs = _dehyphenate_join(a_runs, _spans_to_runs(vl_z))
+            else:
+                sub_indent = (
+                    k > 0
+                    and vl_z.bbox[0] > q_x0 + med_fs * 0.65
+                    and k + 1 < len(zone)
+                    and abs(zone[k + 1].bbox[0] - q_x0) <= med_fs * 0.65
+                )
+                if q_runs and (z_step > med_step * 1.45 or sub_indent):
+                    blocks.append(ParagraphBlock(runs=q_runs, role=q_role))
+                    q_runs = []
+                q_runs = _dehyphenate_join(q_runs, _spans_to_runs(vl_z))
+        if q_runs:
+            blocks.append(ParagraphBlock(runs=q_runs, role=q_role))
+        if a_runs:
+            blocks.append(ParagraphBlock(runs=a_runs, role=a_role))
+
+    def _is_body_para(runs: list[TextRun]) -> bool:
+        t = "".join(r.text for r in runs).strip()
+        return len(t) >= 75 or bool(re.search(r"[.!?…]$", t))
 
     cur_runs: list[TextRun] = []
-    for idx, vl in enumerate(body_lines):
+    seen_body_para = False
+    idx = 0
+    while idx < len(body_lines):
+        vl = body_lines[idx]
         if _line_height(vl) >= med_fs * 1.22:
             if cur_runs:
+                if _is_body_para(cur_runs):
+                    seen_body_para = True
                 blocks.append(ParagraphBlock(runs=cur_runs))
                 cur_runs = []
             lvl = 1 if _line_height(vl) >= med_fs * 1.45 else 2
             blocks.append(HeadingBlock(level=lvl, text=vl.text.strip()))
+            idx += 1
             continue
-        is_indent = idx not in dc_wrapped and vl.bbox[0] > left_margin + med_fs * 0.9
+        # Detect contiguous block-indented excerpt / epigraph zones (>= 2 lines)
+        if _is_indented_block_line(idx):
+            j = idx + 1
+            while j < len(body_lines) and _is_indented_block_line(j) and steps[j - 1] <= med_step * 2.2:
+                j += 1
+            if j - idx >= 2:
+                if cur_runs:
+                    if _is_body_para(cur_runs):
+                        seen_body_para = True
+                    blocks.append(ParagraphBlock(runs=cur_runs))
+                    cur_runs = []
+                _emit_indented_zone(idx, j, is_epigraph=not seen_body_para)
+                idx = j
+                continue
         prev_gap = steps[idx - 1] if idx > 0 else 0.0
+        same_col = idx > 0 and abs(vl.bbox[0] - body_lines[idx - 1].bbox[0]) <= 3.5 and prev_gap <= med_step * 1.25
+        is_indent = idx not in dc_wrapped and not same_col and vl.bbox[0] > body_left + med_fs * 0.75
         new_para = cur_runs and (is_indent or prev_gap > med_step * 1.35)
         if new_para:
+            if _is_body_para(cur_runs):
+                seen_body_para = True
             blocks.append(ParagraphBlock(runs=cur_runs))
             cur_runs = []
         cur_runs = _dehyphenate_join(cur_runs, _spans_to_runs(vl))
+        idx += 1
     if cur_runs:
         blocks.append(ParagraphBlock(runs=cur_runs))
     return blocks, footnotes
@@ -1136,11 +1214,32 @@ def _parse_toc_entries_from_blocks(blocks: list[Block]) -> list[tuple[str, str]]
                     pending_title = ""
                     if len(ct) >= 2:
                         rows.append((ct, m.group(2).strip()))
+                elif (lm := _TOC_LEADER_RE.search(s)):
+                    head = s[: lm.start()]
+                    tail = s[lm.end() :].strip()
+                    ct = _clean_toc_title(f"{pending_title} {head}" if pending_title else head)
+                    pending_title = ""
+                    pg_lbl = tail if re.fullmatch(r"(?:\d{1,4}|[ivxlcdmIVXLCDM]{1,7})", tail) else ""
+                    if len(ct) >= 2:
+                        rows.append((ct, pg_lbl))
                 elif len(s) <= 85 and not re.match(r"^(?:[IVXLCDM]+\.\s*KISIM|BÖLÜM|KISIM|PART)\b", s, re.IGNORECASE):
                     pending_title = f"{pending_title} {s}".strip() if pending_title else s
                 else:
                     pending_title = ""
     return rows
+
+
+def _title_noise_score(title_s: str) -> int:
+    """Count OCR-like intra-word case anomalies & stray single-letter splits."""
+    toks = title_s.split()
+    noise = 0
+    for tok in toks:
+        letters = [c for c in tok if c.isalpha()]
+        if len(letters) == 1 and tok.lower() not in ("a", "o", "i", "v", "x"):
+            noise += 2
+        if len(letters) >= 3 and any(c.islower() for c in letters) and any(c.isupper() for c in letters[1:]):
+            noise += 2
+    return noise
 
 
 def _infer_openings_from_toc(
@@ -1166,8 +1265,13 @@ def _infer_openings_from_toc(
     probe = arabic_rows[:12] + arabic_rows[len(arabic_rows) // 2 : len(arabic_rows) // 2 + 6]
     max_toc_p = max(toc_page_set) if toc_page_set else 0
     for title_s, pnum in probe:
-        # Strip 'I. Bölüm:' prefix for flexible top-line matching
-        t_clean = re.sub(r"^[IVXLCDM0-9]+\.\s*(?:Bölüm|Kitap|Kısım|Chapter)?[:.\s-]*", "", title_s, flags=re.IGNORECASE).strip() or title_s
+        # Strip 'I. Bölüm:' or leading chapter number prefix for flexible top-line matching
+        t_clean = re.sub(
+            r"^(?:[IVXLCDM0-9]+\.\s*(?:Bölüm|Kitap|Kısım|Chapter)?[:.\s-]*|\d{1,3}\s+)",
+            "",
+            title_s,
+            flags=re.IGNORECASE,
+        ).strip() or title_s
         for delta in range(-15, 60):
             cand_p = pnum + delta
             if cand_p <= max_toc_p or cand_p not in geoms:
@@ -1185,11 +1289,45 @@ def _infer_openings_from_toc(
     if best_cnt < 2:
         return {}
 
+    resolved: list[tuple[str, int | None]] = []
     out: dict[int, tuple[str, int, str]] = {}
-    for title_s, pnum in arabic_rows:
-        pdf_p = pnum + best_delta
-        if max_toc_p < pdf_p < page_count and pdf_p in geoms:
+    for title_s, plbl in toc_rows:
+        pdf_p = (int(plbl) + best_delta) if plbl.isdigit() else None
+        if pdf_p is not None and max_toc_p < pdf_p < page_count and pdf_p in geoms:
             out.setdefault(pdf_p, (title_s, 1, "chapter"))
+            resolved.append((title_s, pdf_p))
+        else:
+            resolved.append((title_s, None))
+
+    # Recover TOC rows with garbled/missing page numbers by scanning between resolved neighbors
+    for idx_r, (title_s, pdf_p) in enumerate(resolved):
+        if pdf_p is not None:
+            continue
+        prev_p = next((p for _, p in reversed(resolved[:idx_r]) if p is not None), None)
+        next_p = next((p for _, p in resolved[idx_r + 1 :] if p is not None), None)
+        if prev_p is None:
+            continue
+        hi_p = next_p if next_p is not None else min(page_count, prev_p + 45)
+        if hi_p - prev_p < 2 or hi_p - prev_p > 80:
+            continue
+        t_clean = re.sub(
+            r"^(?:[IVXLCDM0-9]+\.\s*(?:Bölüm|Kitap|Kısım|Chapter)?[:.\s-]*|\d{1,3}\s+)",
+            "",
+            title_s,
+            flags=re.IGNORECASE,
+        ).strip() or title_s
+        best_p, best_sc = None, 0.0
+        for cand_p in range(prev_p + 1, hi_p):
+            pg = geoms.get(cand_p)
+            if not pg or len(pg.lines) < 3:
+                continue
+            top_lines = [vl.text.strip() for vl in pg.lines[:3] if len(vl.text.strip()) <= 85]
+            cands = top_lines + ([" ".join(top_lines[:2])] if len(top_lines) >= 2 else [])
+            sc = max((max(_word_sim(title_s, c), _word_sim(t_clean, c)) for c in cands), default=0.0)
+            if sc > best_sc:
+                best_sc, best_p = sc, cand_p
+        if best_p is not None and best_sc >= 0.65:
+            out.setdefault(best_p, (title_s, 1, "chapter"))
     return out
 
 
@@ -1268,7 +1406,7 @@ def assemble_book_ir(
                 t_blks, _ = _extract_clean_digital_page(pg_t, running_keys, allow_verse=False, preserve_lines=True)
             pre_toc_rows.extend(_parse_toc_entries_from_blocks(t_blks))
 
-        if pre_toc_rows and len(openings_by_page) < max(3, len(pre_toc_rows) // 3):
+        if len(pre_toc_rows) >= 3:
             toc_openings = _infer_openings_from_toc(pre_toc_rows, geoms, toc_page_set, profile.page_count)
             for op_p, op_val in toc_openings.items():
                 openings_by_page.setdefault(op_p, op_val)
@@ -1356,6 +1494,30 @@ def assemble_book_ir(
                         op_title = f"{h0} - {' '.join(sub_parts)}"
                     elif h0 and (not op_title or op_title.startswith("Bölüm ")):
                         op_title = h0
+                    # If leading heading was a bare chapter number / appendix label (e.g. '1', '5', 'Ek I'),
+                    # also consume an immediately following title line matching op_title
+                    if len(h0) <= 6 and page_blocks and isinstance(page_blocks[0], (HeadingBlock, ParagraphBlock)):
+                        nxt_t = (
+                            page_blocks[0].text.strip()
+                            if isinstance(page_blocks[0], HeadingBlock)
+                            else "".join(r.text for r in page_blocks[0].runs).strip()
+                        )
+                        pref_m = re.match(r"^((?:Ek\s+[IVXLCDM]+|\d{1,3}(?:\s+\d)?)\s+)(.+)$", op_title, re.I)
+                        op_pref = pref_m.group(1) if pref_m else ""
+                        op_body = pref_m.group(2) if pref_m else op_title
+                        if 2 <= len(nxt_t) <= 85 and max(_word_sim(nxt_t, op_title), _word_sim(nxt_t, op_body)) >= 0.65:
+                            if _title_noise_score(nxt_t) < _title_noise_score(op_body):
+                                op_title = f"{re.sub(r'\s+', ' ', op_pref.strip())} {nxt_t}".strip() if op_pref else nxt_t
+                            page_blocks = page_blocks[1:]
+                elif page_blocks and isinstance(page_blocks[0], ParagraphBlock):
+                    p0_t = "".join(r.text for r in page_blocks[0].runs).strip()
+                    pref_m = re.match(r"^((?:Ek\s+[IVXLCDM]+|\d{1,3}(?:\s+\d)?)\s+)(.+)$", op_title, re.I)
+                    op_pref = pref_m.group(1) if pref_m else ""
+                    op_body = pref_m.group(2) if pref_m else op_title
+                    if 2 <= len(p0_t) <= 85 and max(_word_sim(p0_t, op_title), _word_sim(p0_t, op_body)) >= 0.65:
+                        if _title_noise_score(p0_t) < _title_noise_score(op_body):
+                            op_title = f"{re.sub(r'\s+', ' ', op_pref.strip())} {p0_t}".strip() if op_pref else p0_t
+                        page_blocks = page_blocks[1:]
                 _start_section(op_title, op_lvl, op_kind)
             elif cur_sec is None:
                 first_title = pdf_path.stem
@@ -1435,12 +1597,15 @@ def assemble_book_ir(
                     matched = best_s
             if matched is not None:
                 used_sec_ids.add(matched.id)
-                # Upgrade terse/noisy section title (e.g. 'V. Bölüm') with cleaner full TOC title
-                if len(raw_title) > len(matched.title) and matched.kind == "chapter":
+                raw_noise = _title_noise_score(raw_title)
+                sec_noise = _title_noise_score(matched.title)
+                # Upgrade terse/noisy section title only if TOC title is at least as clean
+                if len(raw_title) > len(matched.title) and matched.kind == "chapter" and raw_noise <= sec_noise:
                     matched.title = raw_title
+                display_title = matched.title if sec_noise < raw_noise else raw_title
                 toc_entries.append(
                     TocEntry(
-                        title=raw_title,
+                        title=display_title,
                         level=matched.level,
                         section_id=matched.id,
                         page_label=page_lbl,

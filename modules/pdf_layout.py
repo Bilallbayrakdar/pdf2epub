@@ -142,6 +142,93 @@ def _is_meaningful_title_line(text: str) -> bool:
     return True
 
 
+_FN_NUM_START_RE = re.compile(r"^(?:\d{1,3}[.)]?|[*†‡§])\s+\S")
+
+
+def _spurious_gen_spaces(tp: pdfium.PdfTextPage, full_text: str, a: int, b: int) -> set[int]:
+    """Return indices of PDFium-synthesized spaces inserted inside tracked/italic words."""
+    drop: set[int] = set()
+    hs = [
+        cb[3] - cb[1]
+        for ci in range(a, b)
+        if full_text[ci].isalnum()
+        for cb in (tp.get_charbox(ci, loose=False),)
+        if cb[3] - cb[1] > 1.0
+    ]
+    line_h = sorted(hs)[int(len(hs) * 0.85)] if hs else 8.0
+    for ci in range(a, b):
+        if full_text[ci] != " " or pdfium_c.FPDFText_IsGenerated(tp, ci) != 1:
+            continue
+        p = ci - 1
+        while p >= a and full_text[p] == " ":
+            p -= 1
+        n = ci + 1
+        while n < b and full_text[n] == " ":
+            n += 1
+        if p < a or n >= b:
+            continue
+        cp, cn = full_text[p], full_text[n]
+        bp, bn = tp.get_charbox(p, loose=False), tp.get_charbox(n, loose=False)
+        ratio = (bn[0] - bp[2]) / max(line_h, bp[3] - bp[1], bn[3] - bn[1], 1.0)
+        if cp.isdigit() and cn.isdigit() and ratio < 0.78:
+            drop.add(ci)
+        elif (cp.isalpha() or cp in "'’") and (cn.isalpha() or cn in "'’"):
+            thresh = 0.50 if (cp.islower() and cn.isupper()) else 0.58
+            if ratio < thresh:
+                drop.add(ci)
+    return drop
+
+
+def _detect_ruleless_footnote_y(
+    vsegs: list[tuple[float, float, float, float, str, int, int]], h: float, f_cut: float
+) -> float:
+    """Detect bottom footnote block separated by font-size drop + vertical gap when no horizontal rule exists."""
+    content = [
+        s for s in vsegs
+        if s[1] > f_cut
+        and not (_PAGE_NUM_ONLY_RE.fullmatch(s[4]) and (0.5 * (s[1] + s[3]) < h * 0.08 or 0.5 * (s[1] + s[3]) > h * 0.93))
+    ]
+    if len(content) < 4:
+        return 0.0
+    body_hs = sorted(
+        s[3] - s[1]
+        for s in content
+        if len(s[4]) >= 18 and 5.5 <= (s[3] - s[1]) <= 14.0
+    )
+    if len(body_hs) < 3:
+        return 0.0
+    body_h = body_hs[int(len(body_hs) * 0.70)]
+    if body_h < 6.0:
+        return 0.0
+    body_gaps = [
+        content[i][1] - content[i + 1][3]
+        for i in range(len(content) - 1)
+        if abs((content[i][3] - content[i][1]) - body_h) <= 1.2
+        and abs((content[i + 1][3] - content[i + 1][1]) - body_h) <= 1.2
+        and 0.5 < (content[i][1] - content[i + 1][3]) < body_h * 1.5
+    ]
+    med_gap = median(body_gaps) if body_gaps else body_h * 0.35
+
+    # Walk upward from bottom collecting contiguous smaller-font footnote lines (<= 0.88 * body_h)
+    fn_start = len(content)
+    for i in range(len(content) - 1, 0, -1):
+        s = content[i]
+        if s[3] > h * 0.52 or (s[3] - s[1]) > body_h * 0.88:
+            break
+        fn_start = i
+    if fn_start >= len(content) or fn_start == 0:
+        return 0.0
+    fn_slice = content[fn_start:]
+    # Require at least one numbered/symbol footnote marker and a clear gap from the body line above
+    if not any(_FN_NUM_START_RE.match(s[4].strip()) for s in fn_slice):
+        return 0.0
+    above = content[fn_start - 1]
+    gap = above[1] - fn_slice[0][3]
+    if gap < max(body_h * 0.85, med_gap * 2.0):
+        return 0.0
+    return 0.5 * (above[1] + fn_slice[0][3])
+
+
 def _extract_visual_segments(tp: pdfium.PdfTextPage, full_text: str) -> list[tuple[float, float, float, float, str, int, int]]:
     """Return non-empty visual segments `(x0, y0, x1, y1, text, start_ci, end_ci)` sorted top-to-bottom."""
     segs: list[tuple[float, float, float, float, str, int, int]] = []
@@ -205,7 +292,9 @@ def _extract_visual_segments(tp: pdfium.PdfTextPage, full_text: str) -> list[tup
                     merged_subs.append((x0, y0, x1, y1, a, b))
 
             for x0, y0, x1, y1, a, b in merged_subs:
-                txt = full_text[a:b].replace("\ufffe", "-").replace("\x02", "-").replace("\u00ad", "-").strip()
+                drop_sp = _spurious_gen_spaces(tp, full_text, a, b)
+                raw_s = "".join(full_text[ci] for ci in range(a, b) if ci not in drop_sp) if drop_sp else full_text[a:b]
+                txt = raw_s.replace("\ufffe", "-").replace("\x02", "-").replace("\u00ad", "-").strip()
                 if txt and b < raw_end and full_text[b] in ("\ufffe", "\x02", "\u00ad") and not txt.endswith("-"):
                     txt += "-"
                 if txt:
@@ -294,12 +383,18 @@ def extract_book_layout(pdf_path: Path | str | None) -> BookLayoutProfile | None
 
                 tp = page.get_textpage()
                 f_cut = h * 0.045
+                n_chars = tp.count_chars()
+                full_text = tp.get_text_range(0, n_chars) if n_chars > 0 else ""
+                vsegs = _extract_visual_segments(tp, full_text)
                 if rule is not None:
                     ry, rw = rule[3], rule[4]
+                else:
+                    ry = _detect_ruleless_footnote_y(vsegs, h, f_cut)
+                    rw = 0.0
+                if ry > 0.0:
                     body_lns = _clean_pdf_lines(tp.get_text_bounded(0, ry, w, h * 0.96))
                     fn_lns = _clean_pdf_lines(tp.get_text_bounded(0, f_cut, w, ry))
                 else:
-                    ry, rw = 0.0, 0.0
                     body_lns = _clean_pdf_lines(tp.get_text_bounded(0, f_cut, w, h * 0.96))
                     fn_lns = []
                 raw_fn_pages.append(
@@ -314,10 +409,7 @@ def extract_book_layout(pdf_path: Path | str | None) -> BookLayoutProfile | None
                     )
                 )
 
-                n_chars = tp.count_chars()
-                full_text = tp.get_text_range(0, n_chars) if n_chars > 0 else ""
-                vsegs = _extract_visual_segments(tp, full_text)
-                fn_ceil = ry if rule is not None else f_cut
+                fn_ceil = ry if ry > 0.0 else f_cut
                 kept_segs: list[tuple[float, float, float, float, str]] = []
                 right_nums: list[tuple[int, float]] = []
                 left_nums: list[tuple[int, float]] = []
@@ -330,7 +422,7 @@ def extract_book_layout(pdf_path: Path | str | None) -> BookLayoutProfile | None
 
                 for x0, y0, x1, y1, txt, a_ci, b_ci in vsegs:
                     ym = 0.5 * (y0 + y1)
-                    if y1 <= f_cut or (rule is not None and ym < ry):
+                    if y1 <= f_cut or (ry > 0.0 and ym < ry):
                         continue
                     if _PAGE_NUM_ONLY_RE.fullmatch(txt) and (ym < h * 0.08 or ym > h * 0.93 or x0 >= w * 0.70 or x1 <= body_x0 - 4.0):
                         if h * 0.08 <= ym <= h * 0.91:
@@ -414,9 +506,10 @@ def extract_book_layout(pdf_path: Path | str | None) -> BookLayoutProfile | None
             elif pi <= 3 and any(k in joined_key for k in _TITLE_IMPRINT_KEYS):
                 imprint_end = max(imprint_end, pi)
 
-        # 3. Running header & footer keys (top y1/h >= 0.89 or bottom y0/h <= 0.14 repeating >= 3 pages)
+        # 3. Running header & footer keys (top y1/h >= 0.89 or bottom margin y0/h <= 0.09 repeating >= 3 pages)
         top_key_counts: Counter[str] = Counter()
         bot_key_counts: Counter[str] = Counter()
+        bot_key_ys: dict[str, list[float]] = {}
         page_top_key: list[str] = [""] * n_pages
         for pi, segs in enumerate(page_body_segs):
             if not segs:
@@ -437,12 +530,19 @@ def extract_book_layout(pdf_path: Path | str | None) -> BookLayoutProfile | None
                         top_key_counts[fk] += 1
             if len(segs) >= 2 and pi > imprint_end and pi not in toc_set:
                 _, y0_b, _, _, txt_b = segs[-1]
-                if y0_b / max(1.0, h) <= 0.14 and len(txt_b) <= 85 and not _DIVISION_LABEL_RE.match(txt_b.strip()):
+                s_b = txt_b.strip()
+                if (
+                    y0_b / max(1.0, h) <= 0.09
+                    and len(txt_b) <= 85
+                    and not _DIVISION_LABEL_RE.match(s_b)
+                    and not _FN_NUM_START_RE.match(s_b)
+                ):
                     fk_b = fuzzy_layout_key(txt_b)
                     if len(fk_b) >= 4:
                         bot_key_counts[fk_b] += 1
+                        bot_key_ys.setdefault(fk_b, []).append(y0_b)
 
-        def _cluster_running(counts: Counter[str]) -> set[str]:
+        def _cluster_running(counts: Counter[str], y_map: dict[str, list[float]] | None = None) -> set[str]:
             clusters: list[list[str]] = []
             for fk, _ in counts.most_common():
                 placed = False
@@ -453,9 +553,20 @@ def extract_book_layout(pdf_path: Path | str | None) -> BookLayoutProfile | None
                         break
                 if not placed:
                     clusters.append([fk])
-            return {fk for cl in clusters if sum(counts[x] for x in cl) >= 3 for fk in cl}
+            out: set[str] = set()
+            for cl in clusters:
+                if sum(counts[x] for x in cl) < 3:
+                    continue
+                if y_map is not None:
+                    ys = [y for x in cl for y in y_map.get(x, ())]
+                    if ys and (max(ys) - min(ys)) > 12.0:
+                        continue
+                out.update(cl)
+            return out
 
-        running_header_keys = frozenset(_cluster_running(top_key_counts) | _cluster_running(bot_key_counts))
+        running_header_keys = frozenset(
+            _cluster_running(top_key_counts) | _cluster_running(bot_key_counts, bot_key_ys)
+        )
 
         # 4. Part dividers (standalone half-title pages, excluding figure/map pages)
         part_pages: list[int] = []

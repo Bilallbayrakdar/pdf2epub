@@ -31,8 +31,20 @@ p {
   margin: 0 0 0.4em 0;
   text-indent: 1.2em;
 }
-p.first, p.subtext, p.imprint, p.caption {
+p.first, p.subtext, p.imprint, p.caption, p.epigraph, p.epigraph-attr {
   text-indent: 0;
+}
+p.epigraph {
+  margin: 0.6em 1.2em 0.35em 1.2em;
+  font-style: italic;
+  font-size: 0.92em;
+  text-align: left;
+}
+p.epigraph-attr {
+  margin: 0 1.2em 0.9em 2.2em;
+  font-style: normal;
+  font-size: 0.86em;
+  text-align: right;
 }
 p.subtext {
   font-style: italic;

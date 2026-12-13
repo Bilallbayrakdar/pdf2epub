@@ -128,7 +128,11 @@ def _render_block(
         id_attr = f' id="{slot[0]}"' if slot else ""
         if blk.role == "quote":
             return f"<blockquote{id_attr}><p>{inner}</p></blockquote>"
-        cls = blk.role if blk.role in ("subtext", "imprint", "epigraph") else ("first" if is_first_para else "")
+        cls = (
+            "epigraph-attr"
+            if blk.role == "epigraph_attr"
+            else (blk.role if blk.role in ("subtext", "imprint", "epigraph") else ("first" if is_first_para else ""))
+        )
         cls_attr = f' class="{cls}"' if cls else ""
         return f"<p{id_attr}{cls_attr}>{inner}</p>"
 

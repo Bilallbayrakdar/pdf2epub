@@ -13,7 +13,7 @@ from typing import Literal
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 
-from modules.pdf_layout import _extract_visual_segments, extract_book_layout
+from modules.pdf_layout import _extract_visual_segments, _spurious_gen_spaces, extract_book_layout
 
 # @start PDF-IR-CLASS
 ZERO_TEXT_MIN_CHARS = 40
@@ -356,7 +356,10 @@ def extract_page_geoms(
                     cur_sup_chars: list[str] = []
                     sup_prev_word = ""
 
+                    drop_sp = _spurious_gen_spaces(tp, full_txt, a_ci, b_ci)
                     for ci in range(a_ci, b_ci):
+                        if ci in drop_sp:
+                            continue
                         ch = full_txt[ci]
                         if ch in ("\r", "\n"):
                             continue
