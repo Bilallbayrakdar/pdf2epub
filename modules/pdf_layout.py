@@ -156,6 +156,7 @@ def _spurious_gen_spaces(tp: pdfium.PdfTextPage, full_text: str, a: int, b: int)
         if cb[3] - cb[1] > 1.0
     ]
     line_h = sorted(hs)[int(len(hs) * 0.85)] if hs else 8.0
+    cands: list[tuple[int, str, str, float, float]] = []
     for ci in range(a, b):
         if full_text[ci] != " " or pdfium_c.FPDFText_IsGenerated(tp, ci) != 1:
             continue
@@ -169,12 +170,25 @@ def _spurious_gen_spaces(tp: pdfium.PdfTextPage, full_text: str, a: int, b: int)
             continue
         cp, cn = full_text[p], full_text[n]
         bp, bn = tp.get_charbox(p, loose=False), tp.get_charbox(n, loose=False)
-        ratio = (bn[0] - bp[2]) / max(line_h, bp[3] - bp[1], bn[3] - bn[1], 1.0)
+        gap = bn[0] - bp[2]
+        ref_h = max(line_h, bp[3] - bp[1], bn[3] - bn[1], 1.0)
+        cands.append((ci, cp, cn, gap, gap / ref_h))
+
+    letter_gaps = [
+        gap for _, cp, cn, gap, r in cands
+        if (cp.isalpha() or cp in "'’") and (cn.isalpha() or cn in "'’") and r < 0.72
+    ]
+    track_gap = median(letter_gaps) if len(letter_gaps) >= 5 else 0.0
+
+    for ci, cp, cn, gap, ratio in cands:
         if cp.isdigit() and cn.isdigit() and ratio < 0.78:
             drop.add(ci)
         elif (cp.isalpha() or cp in "'’") and (cn.isalpha() or cn in "'’"):
-            thresh = 0.50 if (cp.islower() and cn.isupper()) else 0.58
-            if ratio < thresh:
+            thresh = 0.50 if (cp.islower() and cn.isupper() and cn != "İ") else 0.58
+            if ratio < thresh or (
+                track_gap > 0.0 and not (cp.islower() and cn.isupper() and cn != "İ")
+                and gap < track_gap * 1.48 and ratio < 0.70
+            ):
                 drop.add(ci)
     return drop
 

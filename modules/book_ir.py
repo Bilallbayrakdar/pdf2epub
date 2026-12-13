@@ -1177,9 +1177,19 @@ _TOC_INLINE_ENTRY_RE = re.compile(
 _ROMAN_PREFIX_RE = re.compile(r"^([IVXLCDM]+)\.\s*(.*)$")
 
 
+_LOWER_OK_WORDS = frozenset(
+    {"ve", "ile", "ya", "da", "de", "ki", "bir", "için", "of", "the", "and", "in", "to", "for", "on", "a", "an"}
+)
+
+
 def _clean_toc_title(raw: str) -> str:
     s = _TOC_LEADER_RE.sub(" ", raw)
-    return re.sub(r"\s+", " ", s).strip(" ._-·…")
+    s = re.sub(r"\s+", " ", s).strip(" ._-·…")
+    # Merge OCR-split leading multi-digit chapter numbers (e.g. '1 3 BÜYÜK' -> '13 BÜYÜK')
+    s = re.sub(r"^(\d)\s+(\d)\s+(\d)(?=\s+\S)", r"\1\2\3", s)
+    s = re.sub(r"^(\d)\s+(\d)(?=\s+\S)", r"\1\2", s)
+    s = re.sub(r"\s+([:;,])", r"\1", s)
+    return s
 
 
 def _parse_toc_entries_from_blocks(blocks: list[Block]) -> list[tuple[str, str]]:
@@ -1230,15 +1240,26 @@ def _parse_toc_entries_from_blocks(blocks: list[Block]) -> list[tuple[str, str]]
 
 
 def _title_noise_score(title_s: str) -> int:
-    """Count OCR-like intra-word case anomalies & stray single-letter splits."""
+    """Score OCR-like title defects: stray letters/digits, mid-word case jumps, unexpected lowercase."""
     toks = title_s.split()
     noise = 0
-    for tok in toks:
+    for idx_t, tok in enumerate(toks):
+        if idx_t > 0 and tok.isdigit():
+            noise += 4
+            continue
         letters = [c for c in tok if c.isalpha()]
         if len(letters) == 1 and tok.lower() not in ("a", "o", "i", "v", "x"):
-            noise += 2
-        if len(letters) >= 3 and any(c.islower() for c in letters) and any(c.isupper() for c in letters[1:]):
-            noise += 2
+            noise += 3
+        # Check intra-word uppercase after lowercase within alphabetic runs (excluding apostrophe suffixes)
+        for seg in re.split(r"['’\-:/]+", tok):
+            sl = [c for c in seg if c.isalpha()]
+            if len(sl) >= 2 and any(sl[k].islower() and sl[k + 1].isupper() for k in range(len(sl) - 1)):
+                noise += 3
+            elif len(sl) >= 3 and sl[0].isupper() and sl[1].isupper() and any(c.islower() for c in sl[2:]):
+                noise += 3
+        if idx_t > 0 or not tok.isdigit():
+            if letters and letters[0].islower() and tok.lower() not in _LOWER_OK_WORDS:
+                noise += 1
     return noise
 
 
@@ -1494,9 +1515,9 @@ def assemble_book_ir(
                         op_title = f"{h0} - {' '.join(sub_parts)}"
                     elif h0 and (not op_title or op_title.startswith("Bölüm ")):
                         op_title = h0
-                    # If leading heading was a bare chapter number / appendix label (e.g. '1', '5', 'Ek I'),
+                    # If leading heading was a bare chapter number / appendix label (e.g. '1', '5', '___ 14', 'Ek I'),
                     # also consume an immediately following title line matching op_title
-                    if len(h0) <= 6 and page_blocks and isinstance(page_blocks[0], (HeadingBlock, ParagraphBlock)):
+                    if len(re.sub(r"[_\-\s.]+", "", h0)) <= 6 and page_blocks and isinstance(page_blocks[0], (HeadingBlock, ParagraphBlock)):
                         nxt_t = (
                             page_blocks[0].text.strip()
                             if isinstance(page_blocks[0], HeadingBlock)
@@ -1506,8 +1527,9 @@ def assemble_book_ir(
                         op_pref = pref_m.group(1) if pref_m else ""
                         op_body = pref_m.group(2) if pref_m else op_title
                         if 2 <= len(nxt_t) <= 85 and max(_word_sim(nxt_t, op_title), _word_sim(nxt_t, op_body)) >= 0.65:
-                            if _title_noise_score(nxt_t) < _title_noise_score(op_body):
-                                op_title = f"{re.sub(r'\s+', ' ', op_pref.strip())} {nxt_t}".strip() if op_pref else nxt_t
+                            nxt_clean = re.sub(r"\s+([:;,])", r"\1", nxt_t)
+                            if len(nxt_clean.split()) <= len(op_body.split()) and _title_noise_score(nxt_clean) < _title_noise_score(op_body):
+                                op_title = f"{re.sub(r'\s+', ' ', op_pref.strip())} {nxt_clean}".strip() if op_pref else nxt_clean
                             page_blocks = page_blocks[1:]
                 elif page_blocks and isinstance(page_blocks[0], ParagraphBlock):
                     p0_t = "".join(r.text for r in page_blocks[0].runs).strip()
@@ -1515,8 +1537,9 @@ def assemble_book_ir(
                     op_pref = pref_m.group(1) if pref_m else ""
                     op_body = pref_m.group(2) if pref_m else op_title
                     if 2 <= len(p0_t) <= 85 and max(_word_sim(p0_t, op_title), _word_sim(p0_t, op_body)) >= 0.65:
-                        if _title_noise_score(p0_t) < _title_noise_score(op_body):
-                            op_title = f"{re.sub(r'\s+', ' ', op_pref.strip())} {p0_t}".strip() if op_pref else p0_t
+                        p0_clean = re.sub(r"\s+([:;,])", r"\1", p0_t)
+                        if len(p0_clean.split()) <= len(op_body.split()) and _title_noise_score(p0_clean) < _title_noise_score(op_body):
+                            op_title = f"{re.sub(r'\s+', ' ', op_pref.strip())} {p0_clean}".strip() if op_pref else p0_clean
                         page_blocks = page_blocks[1:]
                 _start_section(op_title, op_lvl, op_kind)
             elif cur_sec is None:
@@ -1603,6 +1626,13 @@ def assemble_book_ir(
                 if len(raw_title) > len(matched.title) and matched.kind == "chapter" and raw_noise <= sec_noise:
                     matched.title = raw_title
                 display_title = matched.title if sec_noise < raw_noise else raw_title
+                display_title = re.sub(r"^(\d{1,3})\s+(?!\d)", r"\1. ", display_title)
+                display_title = re.sub(
+                    r"^((?:Ek|Appendix)\s+[IVXLCDM\d]+)\s+(?![-–—:])",
+                    r"\1 — ",
+                    display_title,
+                    flags=re.I,
+                )
                 toc_entries.append(
                     TocEntry(
                         title=display_title,

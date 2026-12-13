@@ -94,10 +94,11 @@ aside.fn {
   text-indent: 0;
   text-align: left;
 }
-p.toc-item {
-  margin: 0.3em 0;
+p.toc-l1, p.toc-l2, p.toc-l3 {
+  margin: 0.42em 0;
   text-indent: 0;
   text-align: left;
+  line-height: 1.35;
 }
 p.toc-l2 { padding-left: 1.1em; }
 p.toc-l3 { padding-left: 2.0em; }

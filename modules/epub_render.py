@@ -229,6 +229,25 @@ def _render_footnotes(footnotes: list[FootnoteDef], profile: EpubProfile, claime
     return "\n".join(items)
 
 
+_TOC_NUM_PREFIX_RE = re.compile(r"^(\d{1,3})\.?\s+(.+)$")
+_TOC_LABEL_PREFIX_RE = re.compile(
+    r"^((?:Ek|Appendix|Bölüm|Kısım|Kitap|Chapter|Part)\s+[IVXLCDM\d]+)\s*[-–—:.]?\s+(.+)$",
+    re.I,
+)
+_TOC_ROMAN_PREFIX_RE = re.compile(r"^([IVXLCDM]+)\.\s+(.+)$")
+
+
+def _split_toc_prefix(title: str) -> tuple[str, str]:
+    """Split a leading chapter index/label from the TOC entry title for clean visual separation."""
+    if m := _TOC_NUM_PREFIX_RE.match(title):
+        return f"{m.group(1)}.", m.group(2).strip()
+    if m := _TOC_LABEL_PREFIX_RE.match(title):
+        return f"{m.group(1)} —", m.group(2).strip()
+    if m := _TOC_ROMAN_PREFIX_RE.match(title):
+        return f"{m.group(1)}.", m.group(2).strip()
+    return "", title
+
+
 def _render_toc_section(sec: Section, toc: list[TocEntry], lang: str) -> RenderedSpine:
     rows: list[str] = []
     for entry in toc:
@@ -236,7 +255,12 @@ def _render_toc_section(sec: Section, toc: list[TocEntry], lang: str) -> Rendere
         if entry.target_id:
             href += f"#{_safe_id(entry.target_id, 't')}"
         lvl = max(1, min(3, entry.level))
-        rows.append(f'  <p class="toc-item toc-l{lvl}"><a href={quoteattr(href)}>{escape(entry.title)}</a></p>')
+        prefix, body_title = _split_toc_prefix(entry.title)
+        if prefix:
+            inner = f'<strong class="toc-num">{escape(prefix)}</strong>&#160;&#160;<a href={quoteattr(href)}>{escape(body_title)}</a>'
+        else:
+            inner = f'<a href={quoteattr(href)}>{escape(body_title)}</a>'
+        rows.append(f'  <p class="toc-l{lvl}" style="text-align:left;">{inner}</p>')
     body = (
         f'<h1 id="{_safe_id(sec.id, "sec")}">{escape(sec.title)}</h1>\n'
         '<nav class="toc-list">\n'
