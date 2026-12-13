@@ -230,20 +230,18 @@ def _render_footnotes(footnotes: list[FootnoteDef], profile: EpubProfile, claime
 
 
 def _render_toc_section(sec: Section, toc: list[TocEntry], lang: str) -> RenderedSpine:
-    lis: list[str] = []
+    rows: list[str] = []
     for entry in toc:
         href = _sec_filename(entry.section_id)
         if entry.target_id:
             href += f"#{_safe_id(entry.target_id, 't')}"
         lvl = max(1, min(3, entry.level))
-        lis.append(f'    <li class="toc-l{lvl}"><a href={quoteattr(href)}>{escape(entry.title)}</a></li>')
+        rows.append(f'  <p class="toc-item toc-l{lvl}"><a href={quoteattr(href)}>{escape(entry.title)}</a></p>')
     body = (
         f'<h1 id="{_safe_id(sec.id, "sec")}">{escape(sec.title)}</h1>\n'
         '<nav class="toc-list">\n'
-        "  <ol>\n"
-        + "\n".join(lis)
-        + "\n  </ol>\n"
-        "</nav>"
+        + "\n".join(rows)
+        + "\n</nav>"
     )
     return RenderedSpine(
         filename=_sec_filename(sec.id),

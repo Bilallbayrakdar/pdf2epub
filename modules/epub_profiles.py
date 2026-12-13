@@ -94,17 +94,13 @@ aside.fn {
   text-indent: 0;
   text-align: left;
 }
-nav.toc-list ol {
-  list-style-type: none;
-  padding-left: 0;
-  margin: 0.4em 0;
-}
-nav.toc-list li {
+p.toc-item {
   margin: 0.3em 0;
+  text-indent: 0;
   text-align: left;
 }
-nav.toc-list li.toc-l2 { padding-left: 1.1em; }
-nav.toc-list li.toc-l3 { padding-left: 2.0em; }
+p.toc-l2 { padding-left: 1.1em; }
+p.toc-l3 { padding-left: 2.0em; }
 figure {
   margin: 0.8em 0;
   text-align: center;
