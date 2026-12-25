@@ -22,7 +22,7 @@ from modules.pdf_ir_extract import (
     VisualLine,
     extract_page_geoms,
 )
-from modules.pdf_layout import BookLayoutProfile, _DIVISION_LABEL_RE, extract_book_layout, fuzzy_layout_key
+from modules.pdf_layout import BookLayoutProfile, _BLANK_PLACEHOLDER_RE, _DIVISION_LABEL_RE, extract_book_layout, fuzzy_layout_key
 
 # @start PDF-IR-MODEL
 SCHEMA_VERSION = 1
@@ -33,7 +33,7 @@ _INLINE_MD_RE = re.compile(
     r"(\*\*[^*]+\*\*|\*[^*\n]+\*|<sup>[^<]+</sup>|\[\^([^\]]+)\])"
 )
 _BARE_PAGE_NUM_RE = re.compile(r"^\s*(?:\d{1,4}|[ivxlcdmıIVXLCDM]{1,7})\s*$")
-_FOOTNOTE_LINE_RE = re.compile(r"^\s*(?:(\d{1,3})[.)]?|(\*{1,3}|[†‡§]|[•·]{1,3}))\s+(.+)$")
+_FOOTNOTE_LINE_RE = re.compile(r"^\s*(?:(\d{1,3})[.)]?\s+|(\*{1,3}|[†‡§]|[•·]{1,3})(?:\s+|(?=[A-ZÇĞİÖŞÜ])))(.+)$")
 _FN_OCR_SYM_RE = re.compile(r"^\s*(\*{1,3}|[†‡§]|[•·]{1,3}|(?:,\.{1,2}){1,2}|\.{2,6})\s+(.+)$")
 _FN_ABBREV_RE = re.compile(r"(?:^|\W)(?:s|p|pp|no|c|vol|bkz|krş|st|dr|mr|mrs|vs|vd|fig|ch|böl)\.$", re.I)
 _FN_INLINE_PUNCT_RE = re.compile(r"(?<=[.!?,;:\"”'’)\]])(\d{1,3})(?=(?:\s|$|[,.;:!?)\]”\"’—–-]))")
@@ -1021,11 +1021,16 @@ def _extract_clean_digital_page(
     pg: PageGeom, running_keys: set[str], *, allow_verse: bool = True, preserve_lines: bool = False
 ) -> tuple[list[Block], list[tuple[str, list[TextRun]]]]:
     """Build blocks and footnotes directly from clean_digital PageGeom."""
+    if len(pg.lines) == 1 and _BLANK_PLACEHOLDER_RE.match(pg.lines[0].text.strip()):
+        return [], []
     body_lines: list[VisualLine] = []
     fn_lines: list[VisualLine] = []
     for vl in pg.lines:
         txt = vl.text.strip()
-        if not txt or _strip_running_header(txt, running_keys):
+        if not txt:
+            continue
+        is_toc_row = preserve_lines and bool(_TOC_PAGE_NUM_RE.match(txt) or _TOC_SPACE_NUM_RE.match(txt))
+        if not is_toc_row and _strip_running_header(txt, running_keys):
             continue
         # PDF Y increases upward: lines below footnote_rule_y have smaller Y
         if pg.footnote_rule_y > 0 and vl.bbox[3] <= pg.footnote_rule_y + 2.0:
@@ -1502,7 +1507,11 @@ def _parse_toc_entries_from_blocks(blocks: list[Block]) -> list[tuple[str, str]]
                         continue
                 m = _TOC_PAGE_NUM_RE.match(s) or _TOC_SPACE_NUM_RE.match(s)
                 if m:
-                    ct = _clean_toc_title(f"{pending_title} {m.group(1)}" if pending_title else m.group(1))
+                    head_m = m.group(1).strip()
+                    # Don't glue a standalone part/group heading (e.g. 'The TROJAN EPIC') onto a numbered chapter row
+                    if pending_title and re.match(r"^(?:\d{1,3}(?:\.|\s)|(?:Book|Chapter|Bölüm|Kitap|Ek|Appendix)\b)", head_m, re.I):
+                        pending_title = ""
+                    ct = _clean_toc_title(f"{pending_title} {head_m}" if pending_title else head_m)
                     pending_title = ""
                     if len(ct) >= 2:
                         rows.append((ct, m.group(2).strip()))
@@ -1685,8 +1694,14 @@ def assemble_book_ir(
 
         # Map chapter openings and part dividers for section boundaries
         openings_by_page: dict[int, tuple[str, int, str]] = {}
+        is_tr_lang = language.lower().startswith("tr")
         for p in profile.part_divider_pages:
-            openings_by_page[p] = (f"Bölüm {p}", 1, "part")
+            part_txt = " ".join(vl.text.strip() for vl in geoms[p].lines[:2]).strip() if p in geoms else ""
+            if _BLANK_PLACEHOLDER_RE.match(part_txt):
+                continue
+            fallback_part = f"Bölüm {p}" if is_tr_lang else f"Part {p}"
+            part_title = _normalize_toc_title_case(part_txt, language) if part_txt else fallback_part
+            openings_by_page[p] = (part_title, 1, "part")
         for op in profile.chapter_openings:
             title_s = (" ".join(op.heading_lines) or f"Bölüm {op.page_index}").strip()
             openings_by_page[op.page_index] = (
@@ -1770,7 +1785,12 @@ def assemble_book_ir(
             # Decide section boundary
             if p_idx in toc_page_set:
                 if cur_sec is None or cur_sec.kind != "toc":
-                    _start_section("İçindekiler", 1, "toc")
+                    toc_heading = "İçindekiler" if is_tr_lang else "Contents"
+                    if page_blocks and isinstance(page_blocks[0], ParagraphBlock):
+                        h0_t = "".join(r.text for r in page_blocks[0].runs).strip()
+                        if _norm_key(h0_t) in ("icindekiler", "contents", "tableofcontents"):
+                            toc_heading = h0_t
+                    _start_section(toc_heading, 1, "toc")
                 toc_raw_rows.extend(_parse_toc_entries_from_blocks(page_blocks))
             elif p_idx in openings_by_page:
                 op_title, op_lvl, op_kind = openings_by_page[p_idx]
@@ -1833,7 +1853,7 @@ def assemble_book_ir(
                 _start_section(first_title, 1, kind)
             elif cur_sec.kind == "toc":
                 # Left TOC pages -> start body/frontmatter section
-                nxt_title = "Giriş"
+                nxt_title = "Giriş" if is_tr_lang else "Introduction"
                 if page_blocks and isinstance(page_blocks[0], HeadingBlock):
                     nxt_title = page_blocks[0].text.strip() or nxt_title
                     page_blocks = page_blocks[1:]
@@ -1878,12 +1898,18 @@ def assemble_book_ir(
             rm_toc = _ROMAN_PREFIX_RE.match(raw_title)
             toc_roman = rm_toc.group(1) if rm_toc else None
             toc_sub = rm_toc.group(2).strip() if rm_toc else raw_title
+            toc_bare = re.sub(r"^(?:(?:book|chapter|bölüm|kitap|kısım)\s+)?\d{1,3}\.?\s+", "", toc_sub, flags=re.I).strip()
             if matched is None:
                 best_sc, best_s = 0.0, None
                 for s in body_sections:
                     if s.id in used_sec_ids:
                         continue
-                    sc = max(_word_sim(raw_title, s.title), _word_sim(toc_sub, s.title))
+                    sec_bare = re.sub(r"^(?:(?:book|chapter|bölüm|kitap|kısım)\s+)?\d{1,3}\.?\s+", "", s.title, flags=re.I).strip()
+                    sc = max(
+                        _word_sim(raw_title, s.title),
+                        _word_sim(toc_sub, s.title),
+                        _word_sim(toc_bare, sec_bare) if (toc_bare and sec_bare) else 0.0,
+                    )
                     rm_sec = _ROMAN_PREFIX_RE.match(s.title)
                     if toc_roman and rm_sec and rm_sec.group(1) == toc_roman:
                         sc = max(sc, 0.92)
@@ -1901,7 +1927,7 @@ def assemble_book_ir(
                 display_title = matched.title if sec_noise < raw_noise else raw_title
                 display_title = re.sub(r"^(\d{1,3})\s+(?!\d)", r"\1. ", display_title)
                 display_title = re.sub(
-                    r"^((?:Ek|Appendix)\s+[IVXLCDM\d]+)\s+(?![-–—:])",
+                    r"^((?:Ek|Appendix|Book|Chapter)\s+[IVXLCDM\d]+)\s+(?![-–—:])",
                     r"\1 — ",
                     display_title,
                     flags=re.I,
@@ -1925,10 +1951,11 @@ def assemble_book_ir(
             for s in body_sections
         ]
 
-    # Ensure multi-section books always have a clickable İçindekiler page in the spine
+    # Ensure multi-section books always have a clickable TOC page in the spine
     if len(toc_entries) >= 2 and not any(s.kind == "toc" for s in sections):
         insert_at = next((i for i, s in enumerate(sections) if s.kind != "frontmatter"), 0)
-        sections.insert(insert_at, Section(id="sec-toc", title="İçindekiler", level=1, kind="toc"))
+        toc_lbl = "İçindekiler" if is_tr_lang else "Contents"
+        sections.insert(insert_at, Section(id="sec-toc", title=toc_lbl, level=1, kind="toc"))
 
     book_title = (title or pdf_path.stem).strip()
     metadata = BookMetadata(

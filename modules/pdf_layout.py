@@ -52,6 +52,49 @@ _DIVISION_LABEL_RE = re.compile(
 _INLINE_LEFT_COUNTER_RE = re.compile(
     r"^\s*([0-9][0-9OoIlısS\s]{0,5}?)\s+([A-ZÇĞİÖŞÜa-zçğıöşü\"“'‘«—–].*)$"
 )
+_BLANK_PLACEHOLDER_RE = re.compile(
+    r"^(?:this\s+page\s+(?:is\s+)?intentionally\s+left\s+blank|intentionally\s+left\s+blank|bu\s+sayfa\s+boş\s+bırakılmıştır)\.?$",
+    re.I,
+)
+_MACROMAN_OSF_RUN_RE = re.compile(r"[≠∞≤≥∂∑∏π∫ΩΩ]{2,}")
+_MACROMAN_OSF_TR = str.maketrans("≠∞≤≥∂∑∏π∫ΩΩ", "01234567899")
+_MACROMAN_COPY_RE = re.compile(r"(^|\s)∫(?=\s+[≤∞][≠∞≤≥∂∑∏π∫ΩΩ]{3}\b)")
+_MACROMAN_FF_RE = re.compile(r"(?<=[A-Za-z])([√≈∆])(?=[A-Za-z\-\s.,;:!?’”)\]]|$)")
+_MACROMAN_FF_MAP = {"√": "ff", "≈": "ffi", "∆": "ffl"}
+_MACROMAN_FF_ANY_RE = re.compile(r"[√≈∆]")
+
+
+def decode_pdf_text(text: str, *, osf_digits: bool = False) -> str:
+    """Repair Adobe/MacRoman Expert ff-ligatures, doubled single-quotes, and (when detected) oldstyle digits."""
+    if not text:
+        return text
+    if "√" in text or "≈" in text or "∆" in text:
+        pat = _MACROMAN_FF_ANY_RE if osf_digits else _MACROMAN_FF_RE
+        text = pat.sub(lambda m: _MACROMAN_FF_MAP[m.group(0)], text)
+    if "\u2018\u2018" in text:
+        text = text.replace("\u2018\u2018", "\u201c")
+    if "\u2019\u2019" in text:
+        text = text.replace("\u2019\u2019", "\u201d")
+    if osf_digits:
+        text = _MACROMAN_COPY_RE.sub(r"\1©", text).translate(_MACROMAN_OSF_TR)
+    return text
+
+
+def _detect_macroman_osf_digits(pdf: pdfium.PdfDocument, n_pages: int) -> bool:
+    """Detect PDFs whose Expert/OsF font maps 0–9 to MacRoman math symbols (≠∞≤≥∂∑∏π∫Ω)."""
+    sample = sorted({*range(min(10, n_pages)), *(int(i * (n_pages - 1) / 15) for i in range(16))}) if n_pages > 1 else [0]
+    hits = 0
+    syms: set[str] = set()
+    for pi in sample:
+        tp = pdf[pi].get_textpage()
+        nc = tp.count_chars()
+        txt = tp.get_text_range(0, nc) if nc > 0 else ""
+        for m in _MACROMAN_OSF_RUN_RE.finditer(txt):
+            hits += 1
+            syms.update(m.group(0))
+            if hits >= 3 and len(syms) >= 3:
+                return True
+    return False
 
 
 def fuzzy_layout_key(text: str) -> str:
@@ -107,6 +150,7 @@ class BookLayoutProfile:
     chapter_openings: tuple[ChapterOpening, ...]
     footnote_zones: tuple[FootnoteZone, ...]
     verse_margin_counters: tuple[MarginCounter, ...]
+    has_macroman_osf_digits: bool = False
 
 
 def _clean_pdf_lines(raw: str) -> list[str]:
@@ -142,7 +186,7 @@ def _is_meaningful_title_line(text: str) -> bool:
     return True
 
 
-_FN_NUM_START_RE = re.compile(r"^(?:\d{1,3}[.)]?|[*†‡§])\s+\S")
+_FN_NUM_START_RE = re.compile(r"^(?:\d{1,3}[.)]?\s+\S|[*†‡§](?:\s+\S|[A-ZÇĞİÖŞÜ]))")
 
 
 def _spurious_gen_spaces(tp: pdfium.PdfTextPage, full_text: str, a: int, b: int) -> set[int]:
@@ -243,7 +287,9 @@ def _detect_ruleless_footnote_y(
     return 0.5 * (above[1] + fn_slice[0][3])
 
 
-def _extract_visual_segments(tp: pdfium.PdfTextPage, full_text: str) -> list[tuple[float, float, float, float, str, int, int]]:
+def _extract_visual_segments(
+    tp: pdfium.PdfTextPage, full_text: str, *, osf_digits: bool = False
+) -> list[tuple[float, float, float, float, str, int, int]]:
     """Return non-empty visual segments `(x0, y0, x1, y1, text, start_ci, end_ci)` sorted top-to-bottom."""
     segs: list[tuple[float, float, float, float, str, int, int]] = []
     n_chars = len(full_text)
@@ -312,6 +358,7 @@ def _extract_visual_segments(tp: pdfium.PdfTextPage, full_text: str) -> list[tup
                 if txt and b < raw_end and full_text[b] in ("\ufffe", "\x02", "\u00ad") and not txt.endswith("-"):
                     txt += "-"
                 if txt:
+                    txt = decode_pdf_text(txt, osf_digits=osf_digits)
                     segs.append((x0, y0, x1, y1, txt, a, b))
         pos = line_end + 1
     segs.sort(key=lambda s: (-0.5 * (s[1] + s[3]), s[0]))
@@ -336,6 +383,7 @@ def extract_book_layout(pdf_path: Path | str | None) -> BookLayoutProfile | None
     pdf = pdfium.PdfDocument(resolved)
     try:
         n_pages = len(pdf)
+        has_macroman_osf = _detect_macroman_osf_digits(pdf, n_pages)
         raw_fn_pages: list[tuple[int, float, float, float, str, str, str]] = []
         page_dims: list[tuple[float, float]] = []
         page_big_img_ratio: list[float] = []
@@ -399,7 +447,7 @@ def extract_book_layout(pdf_path: Path | str | None) -> BookLayoutProfile | None
                 f_cut = h * 0.045
                 n_chars = tp.count_chars()
                 full_text = tp.get_text_range(0, n_chars) if n_chars > 0 else ""
-                vsegs = _extract_visual_segments(tp, full_text)
+                vsegs = _extract_visual_segments(tp, full_text, osf_digits=has_macroman_osf)
                 if rule is not None:
                     ry, rw = rule[3], rule[4]
                 else:
@@ -592,6 +640,8 @@ def extract_book_layout(pdf_path: Path | str | None) -> BookLayoutProfile | None
             if not (1 <= len(meaningful) <= 2):
                 continue
             combined = " ".join(s[4].strip() for s in meaningful)
+            if _BLANK_PLACEHOLDER_RE.match(combined):
+                continue
             letters = [c for c in combined if c.isalpha()]
             if not (3 <= len(letters) <= 45):
                 continue
@@ -658,6 +708,7 @@ def extract_book_layout(pdf_path: Path | str | None) -> BookLayoutProfile | None
             chapter_openings=tuple(openings),
             footnote_zones=footnote_zones,
             verse_margin_counters=tuple(verse_counters),
+            has_macroman_osf_digits=has_macroman_osf,
         )
         _LAYOUT_PROFILE_CACHE[cache_key] = profile
         return profile

@@ -13,7 +13,7 @@ from typing import Literal
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 
-from modules.pdf_layout import _extract_visual_segments, _spurious_gen_spaces, extract_book_layout
+from modules.pdf_layout import _extract_visual_segments, _spurious_gen_spaces, decode_pdf_text, extract_book_layout
 
 # @start PDF-IR-CLASS
 ZERO_TEXT_MIN_CHARS = 40
@@ -259,6 +259,7 @@ def extract_page_geoms(
     """Extract per-page 2D visual lines, styles, margin counters, superscripts, footnote rules, and figures."""
     resolved = str(Path(pdf_path).resolve())
     layout = profile if profile is not None else extract_book_layout(resolved)
+    osf_digits = bool(getattr(layout, "has_macroman_osf_digits", False))
     fn_by_page = {z.page_index: z for z in layout.footnote_zones} if layout else {}
     mc_by_page: dict[int, list[tuple[float, int, str]]] = defaultdict(list)
     if layout:
@@ -305,7 +306,7 @@ def extract_page_geoms(
                     result[pi] = PageGeom(pi, w, h, (), fn_rule_y, is_cont_fn, False, (), tuple(figures))
                     continue
 
-                segs = _extract_visual_segments(tp, full_txt)
+                segs = _extract_visual_segments(tp, full_txt, osf_digits=osf_digits)
                 page_mcs = list(mc_by_page.get(pi, ()))
                 used_mc: set[int] = set()
                 vlines: list[VisualLine] = []
@@ -404,6 +405,28 @@ def extract_page_geoms(
                         sup_anchors.append(SupAnchor("".join(cur_sup_chars), sup_prev_word, len(vlines)))
                     if cur_chars and cur_style is not None:
                         spans.append(StyledSpan("".join(cur_chars), *cur_style))
+                    spans = [
+                        StyledSpan(decode_pdf_text(sp.text, osf_digits=osf_digits), sp.italic, sp.bold, sp.sup)
+                        for sp in spans
+                    ]
+                    if matched_mc is not None and matched_side == "left" and spans:
+                        # Strip the matched left-margin verse counter from leading spans so it isn't duplicated
+                        mc_str = str(matched_mc)
+                        joined_sp = "".join(sp.text for sp in spans)
+                        m_sp = _LEFT_COUNTER_STRIP_RE.match(joined_sp)
+                        if m_sp and m_sp.group(0).strip() == mc_str:
+                            cut = m_sp.end()
+                            trimmed: list[StyledSpan] = []
+                            for sp in spans:
+                                if cut >= len(sp.text):
+                                    cut -= len(sp.text)
+                                    continue
+                                if cut > 0:
+                                    sp = StyledSpan(sp.text[cut:], sp.italic, sp.bold, sp.sup)
+                                    cut = 0
+                                if sp.text:
+                                    trimmed.append(sp)
+                            spans = trimmed
                     if line_txt.endswith("-") and spans and not spans[-1].text.rstrip().endswith("-"):
                         last_sp = spans[-1]
                         spans[-1] = StyledSpan(last_sp.text.rstrip() + "-", last_sp.italic, last_sp.bold, last_sp.sup)
@@ -417,7 +440,11 @@ def extract_page_geoms(
                 mc_hits = sum(1 for vl in vlines if vl.margin_counter is not None)
                 max_bw = max(body_widths, default=0.0)
                 short_lines = sum(1 for bw in body_widths if max_bw > 80.0 and bw < SHORT_LINE_WIDTH_RATIO * max_bw)
-                is_verse = mc_hits >= 2 or (len(body_widths) >= 10 and short_lines >= 8 and short_lines / len(body_widths) >= 0.55)
+                is_verse = (
+                    mc_hits >= 2
+                    or (mc_hits == 1 and len(body_widths) <= 10)
+                    or (len(body_widths) >= 10 and short_lines >= 8 and short_lines / len(body_widths) >= 0.55)
+                )
 
                 # On MRC/scanned pages (full-page background raster + text layer), replace the
                 # full-page raster bbox with clean non-text vertical bands so inline illustrations
