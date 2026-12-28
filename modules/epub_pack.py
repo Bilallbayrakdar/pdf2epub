@@ -13,7 +13,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 from PIL import Image
 
-from modules.book_ir import BookIR, TocEntry
+from modules.book_ir import BookIR
 from modules.epub_profiles import EpubProfile, get_profile
 from modules.epub_render import RenderedSpine, _safe_id, _sec_filename, render_book_spines
 from modules.ir_verify import verify_book_ir

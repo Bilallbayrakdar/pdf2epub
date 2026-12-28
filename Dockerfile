@@ -1,17 +1,17 @@
-# CPU-only image. For GPU acceleration install a CUDA/ROCm PyTorch build
-# instead (see README) or run natively.
+# CPU-only image. For GPU acceleration install with `--extra cuda` or run natively.
 FROM python:3.13-slim
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev
 
 COPY main.py .
 COPY modules/ modules/
 
-# marker-pdf downloads its models on first run; mount a volume at this path
-# to cache them across container runs.
+ENV PATH="/app/.venv/bin:$PATH"
 ENV HF_HOME=/models
 VOLUME /models
 

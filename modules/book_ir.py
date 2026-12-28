@@ -1320,7 +1320,7 @@ def _render_figure_crop(
     page = bmp = None
     try:
         page = pdf[page_idx]
-        w_pt, h_pt = float(page.get_width()), float(page.get_height())
+        h_pt = float(page.get_height())
         scale = dpi / 72.0
         bmp = page.render(scale=scale)
         img = bmp.to_pil()

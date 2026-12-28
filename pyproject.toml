@@ -1,0 +1,29 @@
+[project]
+name = "pdf2epub"
+version = "1.1.0"
+description = "PDF to EPUB converter with layout preservation and local OCR"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pypdfium2>=4.30.0",
+    "Pillow>=10.0.0",
+    "lxml>=5.3.0",
+    "huggingface-hub>=0.28.0",
+    "tqdm>=4.66.0",
+    "mlx-vlm>=0.3.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[project.optional-dependencies]
+cuda = [
+    "torch",
+    "transformers",
+    "accelerate",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.8.0",
+]
+
+[tool.uv]
+package = false

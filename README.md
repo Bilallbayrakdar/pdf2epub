@@ -72,9 +72,9 @@ py -3.13 -m venv .venv
 .venv\Scripts\activate
 ```
 
-2. Install Python dependencies (this installs PyTorch as well):
+2. Sync Python dependencies with `uv`:
 ```bash
-pip install -r requirements.txt
+uv sync
 ```
 
 3. GPU acceleration (optional):
@@ -212,9 +212,9 @@ source venv/bin/activate  # Linux/Mac
 venv\Scripts\activate     # Windows
 ```
 
-3. Install development dependencies:
+3. Sync development dependencies:
 ```bash
-pip install -r requirements.txt
+uv sync
 ```
 
 ## 📄 License
