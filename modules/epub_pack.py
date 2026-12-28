@@ -13,7 +13,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 from PIL import Image
 
-from modules.book_ir import BookIR
+from modules.book_ir import BookIR, encode_raster_image
 from modules.epub_profiles import EpubProfile, get_profile
 from modules.epub_render import RenderedSpine, _safe_id, _sec_filename, render_book_spines
 from modules.ir_verify import verify_book_ir
@@ -42,24 +42,20 @@ def _media_type(rel_path: str) -> str:
     }.get(ext, "application/octet-stream")
 
 
-def _prepare_image_bytes(img_path: Path, max_width: int | None) -> bytes:
+def _prepare_image(img_path: Path, rel: str, max_width: int | None) -> tuple[str, bytes]:
     raw = img_path.read_bytes()
-    if max_width is None or img_path.suffix.lower() == ".svg":
-        return raw
+    ext = img_path.suffix.lower()
+    if ext == ".svg":
+        return rel, raw
     with Image.open(io.BytesIO(raw)) as im:
-        if im.width <= max_width:
-            return raw
-        new_h = max(1, int(round(im.height * (max_width / float(im.width)))))
-        resized = im.resize((max_width, new_h), Image.Resampling.LANCZOS)
-        buf = io.BytesIO()
-        fmt = "JPEG" if img_path.suffix.lower() in (".jpg", ".jpeg") else "PNG"
-        if fmt == "JPEG":
-            if resized.mode not in ("RGB", "L"):
-                resized = resized.convert("RGB")
-            resized.save(buf, format="JPEG", quality=88, optimize=True, progressive=False)
-        else:
-            resized.save(buf, format=fmt, optimize=True)
-        return buf.getvalue()
+        is_baseline_jpg = ext in (".jpg", ".jpeg") and not im.info.get("progressive")
+        if is_baseline_jpg and (max_width is None or im.width <= max_width):
+            return rel, raw
+        payload, new_ext = encode_raster_image(im, max_width=max_width, jpeg_quality=82)
+        if new_ext == ext and len(payload) >= len(raw) and (max_width is None or im.width <= max_width):
+            return rel, raw
+        new_rel = rel if new_ext == ext else f"{posixpath.splitext(rel)[0]}{new_ext}"
+        return new_rel, payload
 
 
 def _toc_tree_entries(ir: BookIR, spines: list[RenderedSpine]) -> list[tuple[str, str, int]]:
@@ -162,6 +158,7 @@ def _build_content_opf(
     uid: str,
     spines: list[RenderedSpine],
     image_rels: list[str],
+    cover_rel: str | None = None,
 ) -> str:
     modified = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     meta_lines = [
@@ -174,7 +171,8 @@ def _build_content_opf(
         meta_lines.append(f"    <dc:creator>{escape(ir.metadata.author)}</dc:creator>")
     if ir.metadata.publisher:
         meta_lines.append(f"    <dc:publisher>{escape(ir.metadata.publisher)}</dc:publisher>")
-    if ir.metadata.cover_image and ir.metadata.cover_image in image_rels:
+    cover_href = cover_rel if cover_rel is not None else ir.metadata.cover_image
+    if cover_href and cover_href in image_rels:
         meta_lines.append('    <meta name="cover" content="cover-img"/>')
 
     manifest: list[str] = [
@@ -191,7 +189,7 @@ def _build_content_opf(
         spine_refs.append(f'    <itemref idref={quoteattr(item_id)}/>')
 
     for idx, rel in enumerate(image_rels, start=1):
-        is_cover = rel == ir.metadata.cover_image
+        is_cover = rel == cover_href
         iid = "cover-img" if is_cover else f"img-{idx}"
         props = ' properties="cover-image"' if is_cover else ""
         manifest.append(
@@ -199,7 +197,7 @@ def _build_content_opf(
         )
 
     guide_lines: list[str] = []
-    if ir.metadata.cover_image and ir.metadata.cover_image in image_rels:
+    if cover_href and cover_href in image_rels:
         guide_lines = [
             "  <guide>",
             '    <reference type="cover" title="Kapak" href="cover.xhtml"/>',
@@ -311,22 +309,42 @@ def build_epub_from_ir(
     spines = render_book_spines(ir, profile)
     uid = ir.metadata.identifier or f"urn:uuid:{uuid.uuid4()}"
 
-    # Collect existing figures from work_dir
+    # Collect & compact existing figures from work_dir
     work_dir = Path(work_dir)
     image_rels: list[str] = []
     image_payloads: dict[str, bytes] = {}
+    rel_map: dict[str, str] = {}
     if ir.figures:
         _stage(f"preparing {len(ir.figures)} image(s)")
     for rel in ir.figures:
         img_p = work_dir / rel
         if img_p.is_file():
-            image_rels.append(rel)
-            image_payloads[rel] = _prepare_image_bytes(img_p, profile.max_image_width)
+            final_rel, payload = _prepare_image(img_p, rel, profile.max_image_width)
+            if final_rel in image_payloads and final_rel != rel:
+                stem, ext = posixpath.splitext(final_rel)
+                n = 1
+                while f"{stem}_{n}{ext}" in image_payloads:
+                    n += 1
+                final_rel = f"{stem}_{n}{ext}"
+            image_rels.append(final_rel)
+            image_payloads[final_rel] = payload
+            if final_rel != rel:
+                rel_map[rel] = final_rel
 
+    if rel_map:
+        remapped: list[RenderedSpine] = []
+        for sp in spines:
+            xh = sp.xhtml
+            for old_r, new_r in rel_map.items():
+                xh = xh.replace(f"src={quoteattr(old_r)}", f"src={quoteattr(new_r)}")
+            remapped.append(RenderedSpine(sp.filename, sp.id, sp.title, sp.level, xh))
+        spines = remapped
+
+    cover_rel = rel_map.get(ir.metadata.cover_image, ir.metadata.cover_image) if ir.metadata.cover_image else None
     toc_entries = _toc_tree_entries(ir, spines)
     nav_xhtml = _build_nav_xhtml(ir, toc_entries)
     toc_ncx = _build_toc_ncx(uid, ir.metadata.title, toc_entries)
-    content_opf = _build_content_opf(ir, uid, spines, image_rels)
+    content_opf = _build_content_opf(ir, uid, spines, image_rels, cover_rel=cover_rel)
 
     # Pre-validate all XML/XHTML through [XHT-GATE] before packaging
     _stage(f"validating {len(spines)} XHTML spine(s)")

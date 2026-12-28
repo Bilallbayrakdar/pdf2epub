@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gc
+import io
 import json
 import os
 import re
@@ -13,6 +14,7 @@ from statistics import median
 from typing import Any, Literal, Union
 
 import pypdfium2 as pdfium
+from PIL import Image, ImageChops, ImageStat
 
 from modules.cover_extract import extract_book_cover
 from modules.pdf_ir_extract import (
@@ -1306,6 +1308,52 @@ def _extract_ocr_page(
     return blocks, footnotes
 
 
+def encode_raster_image(
+    im: Image.Image,
+    *,
+    max_width: int | None = None,
+    jpeg_quality: int = 82,
+) -> tuple[bytes, str]:
+    """Encode a raster image to the smallest e-reader-safe format (baseline JPEG or optimized PNG)."""
+    if max_width is not None and im.width > max_width:
+        new_h = max(1, int(round(im.height * (max_width / float(im.width)))))
+        im = im.resize((max_width, new_h), Image.Resampling.LANCZOS)
+
+    if im.mode in ("RGBA", "LA") and im.getchannel("A").getextrema()[0] < 250:
+        pbuf = io.BytesIO()
+        im.save(pbuf, format="PNG", optimize=True)
+        return pbuf.getvalue(), ".png"
+
+    if im.mode in ("1", "L"):
+        work = im.convert("L")
+    else:
+        rgb = im.convert("RGB")
+        r, g, b = rgb.split()
+        max_chroma = max(
+            ImageChops.difference(r, g).getextrema()[1],
+            ImageChops.difference(r, b).getextrema()[1],
+            ImageChops.difference(g, b).getextrema()[1],
+        )
+        work = rgb.convert("L") if max_chroma <= 10 else rgb
+
+    jbuf = io.BytesIO()
+    work.save(jbuf, format="JPEG", quality=jpeg_quality, optimize=True, progressive=False)
+    jbytes = jbuf.getvalue()
+
+    # Only benchmark lossless PNG on flat / low-color digital graphics (avoids slow zlib on photos/scans)
+    is_flat_graphic = work.getcolors(maxcolors=64) is not None
+    if not is_flat_graphic and work.mode == "L":
+        hist = work.histogram()
+        is_flat_graphic = max(hist) >= 0.70 * (work.width * work.height)
+    if is_flat_graphic:
+        pbuf = io.BytesIO()
+        work.save(pbuf, format="PNG", optimize=True)
+        pbytes = pbuf.getvalue()
+        if len(pbytes) <= len(jbytes) * 1.15:
+            return pbytes, ".png"
+    return jbytes, ".jpg"
+
+
 def _render_figure_crop(
     pdf_or_path: Path | pdfium.PdfDocument,
     page_idx: int,
@@ -1313,8 +1361,8 @@ def _render_figure_crop(
     out_path: Path,
     dpi: int = 150,
     tight_crop: bool = True,
-) -> bool:
-    """Render a figure bbox crop, tight-crop white page margins, and reject blank/tiny strips."""
+) -> Path | None:
+    """Render a figure bbox crop, tight-crop paper margins adaptively, reject blanks, and encode compactly."""
     owns_pdf = not isinstance(pdf_or_path, pdfium.PdfDocument)
     pdf = pdfium.PdfDocument(str(pdf_or_path)) if owns_pdf else pdf_or_path
     page = bmp = None
@@ -1329,40 +1377,56 @@ def _render_figure_crop(
         x1 = min(img.width, int(bbox[2] * scale))
         y1 = min(img.height, int((h_pt - bbox[1]) * scale))
         if (x1 - x0) < 120 or (y1 - y0) < 90:
-            return False
+            return None
         crop = img.crop((x0, y0, x1, y1))
         gray = crop.convert("L")
         ext = gray.getextrema()
         if ext[1] - ext[0] < 25:
-            return False
+            return None
         if tight_crop:
-            # Find tight non-white ink bounding box so full-page white margins are stripped
-            mask = gray.point(lambda px: 255 if px < 232 else 0)
-            ink_box = mask.getbbox()
+            # Estimate paper luminance from 4% inset interior so scanner gutter shadows don't fake ink
+            cw, ch = gray.size
+            mx, my = max(1, int(cw * 0.04)), max(1, int(ch * 0.04))
+            inner = gray.crop((mx, my, max(mx + 1, cw - mx), max(my + 1, ch - my)))
+            hist = inner.histogram()
+            tot = max(1, sum(hist))
+            cum = 0
+            p85 = 255
+            for v, c in enumerate(hist):
+                cum += c
+                if cum >= 0.85 * tot:
+                    p85 = v
+                    break
+            bg = max(180, p85)
+            thr = max(100, min(230, bg - (25 if p85 >= 250 else 38)))
+            in_mask = inner.point(lambda px: 255 if px < thr else 0)
+            ink_box = in_mask.getbbox()
             if ink_box is None:
-                return False
+                return None
             ix0, iy0, ix1, iy1 = ink_box
-            if (ix1 - ix0) < 130 or (iy1 - iy0) < 95 or (ix1 - ix0) * (iy1 - iy0) < 25_000:
-                return False
-            # Reject sparse speck/rule-only whitespace bands (< 0.8% ink pixels)
-            ink_hist = mask.crop(ink_box).histogram()
-            ink_px = ink_hist[255]
-            box_area = max(1, (ix1 - ix0) * (iy1 - iy0))
-            if ink_px / box_area < 0.008:
-                return False
+            bw, bh = ix1 - ix0, iy1 - iy0
+            if bw < 130 or bh < 95 or bw * bh < 25_000:
+                return None
+            ink_px = in_mask.crop(ink_box).histogram()[255]
+            if ink_px / max(1, bw * bh) < 0.008:
+                return None
+            if ImageStat.Stat(inner.crop(ink_box)).stddev[0] < 9.0:
+                return None
+            # Preserve full-bleed edges when ink reaches inset boundary; otherwise pad tightly
             pad = 10
-            crop = crop.crop((
-                max(0, ix0 - pad),
-                max(0, iy0 - pad),
-                min(crop.width, ix1 + pad),
-                min(crop.height, iy1 + pad),
-            ))
+            fx0 = 0 if ix0 <= 2 else max(0, mx + ix0 - pad)
+            fy0 = 0 if iy0 <= 2 else max(0, my + iy0 - pad)
+            fx1 = cw if ix1 >= inner.width - 2 else min(cw, mx + ix1 + pad)
+            fy1 = ch if iy1 >= inner.height - 2 else min(ch, my + iy1 + pad)
+            crop = crop.crop((fx0, fy0, fx1, fy1))
         else:
             if crop.width < 150 or crop.height < 150 or crop.width * crop.height < 50_000:
-                return False
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        crop.save(out_path, format="PNG", compress_level=1)
-        return True
+                return None
+        payload, suffix = encode_raster_image(crop, jpeg_quality=84)
+        final_path = out_path.with_suffix(suffix)
+        final_path.parent.mkdir(parents=True, exist_ok=True)
+        final_path.write_bytes(payload)
+        return final_path
     finally:
         bmp = page = None  # type: ignore[assignment]
         if owns_pdf:
@@ -1765,9 +1829,11 @@ def assemble_book_ir(
                 bot_figs: list[Block] = []
                 top_text_y = max((vl.bbox[3] for vl in pg.lines), default=0.0)
                 for fi, fbox in enumerate(pg.figures):
-                    fname = f"p{p_idx:04d}_fig{fi}.png"
-                    if _render_figure_crop(fig_pdf, p_idx, fbox.bbox, img_dir / fname, tight_crop=True):
-                        rel = f"images/{fname}"
+                    saved = _render_figure_crop(
+                        fig_pdf, p_idx, fbox.bbox, img_dir / f"p{p_idx:04d}_fig{fi}.img", tight_crop=True
+                    )
+                    if saved is not None:
+                        rel = f"images/{saved.name}"
                         figures.append(rel)
                         fblk = FigureBlock(src=rel, alt=f"Şekil {len(figures)}")
                         if top_text_y > 0 and fbox.bbox[1] >= top_text_y - 6.0:
